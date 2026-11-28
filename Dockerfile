@@ -1,12 +1,16 @@
 # gwr を源内OSS の Web の ExApp として登録し WebUI から動作確認するためのコンテナ。
 # 委譲先（LLM/RAG/CI）は持ち込まず、Excel/CSV 加工は Fake LLM で同期実走する。
-FROM python:3.12-slim
+# ベースは版と digest の両方で固定する（2026-11-28）。上げるときは版と digest を一緒に替える。
+FROM python:3.12.16-slim-trixie@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b
 
 WORKDIR /app
 COPY . /app
 
-# serve（fastapi/uvicorn）＋ http（httpx＝委譲先 LLM/RAG/CI 接続）込み。console script `gwr` が入る。
-RUN pip install --no-cache-dir ".[serve,http]"
+# 依存は uv.lock から書き出した hash つきの一覧（requirements.lock.txt）で入れる。
+# serve（fastapi/uvicorn）＋ http（httpx＝委譲先 LLM/RAG/CI 接続）込み。uv.lock を上げたら書き出し直す。
+# 本体は依存を解かずに入れる（--no-deps）。console script `gwr` が入る。
+RUN pip install --no-cache-dir --require-hashes -r requirements.lock.txt \
+    && pip install --no-cache-dir --no-deps .
 
 # 非root実行（コンテナエスケープ時の被害低減）。ベースイメージの既存ユーザ（uid<1000）と衝突しない
 # 高位の固定 uid/gid を使う（決定的・再現可能）。コンテナ自身の /etc/passwd で解決するためホストとは独立。

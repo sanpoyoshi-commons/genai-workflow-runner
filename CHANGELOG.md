@@ -3,6 +3,23 @@
 このファイルは利用者から見た変更点をまとめたものです。各リリースの詳細は
 GitHub Releases を参照してください。
 
+## 0.3.2 — 2026-11-28
+
+### Security
+
+- `http` extra が引く certifi を 2026.11.20 に上げた（GHSA-6q48-6c7w-9gw2。秘密鍵が
+  漏れて失効した eMudhra の中間 CA を除いた版）
+- `mcp` extra が引く opentelemetry-api を 1.45.2 に上げた（CVE-2026-114603・
+  CVE-2026-126360）。`mcp` extra を入れていない環境には関係しない
+- コンテナのベースを `python:3.12.16-slim-trixie` にし、版と digest で固定した。
+  これまでは `python:3.12-slim` で、ビルドした日の版になっていた
+
+### Changed
+
+- コンテナの依存を、`uv.lock` から書き出した hash つきの一覧（`requirements.lock.txt`）で
+  入れるようにした。ビルドのたびに最新の版を解かない。`uv.lock` を更新したら一覧も
+  書き出し直す（README の手順）
+
 ## 0.3.1 — 2026-10-16
 
 ### Security

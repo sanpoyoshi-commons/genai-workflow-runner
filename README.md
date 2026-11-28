@@ -66,6 +66,9 @@ uv run gwr run examples/hello.toml
 uv run pytest
 ```
 
+`uv.lock` を更新したら、コンテナ用の `requirements.lock.txt` も書き出し直してください
+（`uv export --frozen --no-dev --extra serve --extra http --no-emit-project -o requirements.lock.txt`）。
+
 ## フロー TOML を AI に書かせる（MCP）
 
 TOML を手で書かずに済ませたい場合は、**`gwr mcp` で MCP サーバを起動**して、お使いの
