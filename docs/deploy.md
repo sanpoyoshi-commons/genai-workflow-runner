@@ -27,7 +27,8 @@ export GWR_API_KEY=secret123   # 下の curl と ExApp 登録の apiKey で同�
 uv run gwr serve examples/poc.toml --host 0.0.0.0 --port 8000
 ```
 
-- `GWR_API_KEY` を設定すると `/invoke` が `x-api-key` を検証します（未設定なら認証なし）。
+- `GWR_API_KEY` を設定すると `/invoke` が `x-api-key` を検証します。未設定または空のまま
+  `127.0.0.1` 以外で待受けようとすると、起動を拒否します。
 - 実 LLM/RAG/CI に繋ぐなら `GWR_*_ENDPOINT` 系を併せて設定（[委譲先への接続](delegates.md)）。
 
 動作確認：
@@ -70,6 +71,7 @@ ExApp として登録します。gwr 本体は源内OSS と同居する必要は
 - gwr を公開 HTTPS で配置する（任意のホスト/クラウド）。前段に TLS 終端（リバース
   プロキシ等）を置き、`/invoke` を HTTPS で公開します。
 - `GWR_API_KEY` を**必ず**設定する。源内OSS の Web からの呼び出しはこの `x-api-key` で検証されます。
+  未設定・空では公開ホストで起動しません。
 
 ### 2. 委譲先（LLM/RAG/CI）の認証を設定する（使うフローのみ）
 

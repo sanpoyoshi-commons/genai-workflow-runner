@@ -111,3 +111,14 @@ type = "text"
 """
     report = validate_text(bad)
     assert any(i.reason == "OUTPUT_READ_BEFORE_WRITE" for i in report.by_category("dataflow"))
+
+
+def test_reference_over_length_limit_is_bad_reference():
+    from gwr.expr import MAX_REFERENCE_LEN
+
+    long_ref = "$.tables.raw" + ".a" * (MAX_REFERENCE_LEN // 2)
+    assert len(long_ref) > MAX_REFERENCE_LEN
+    flow = GOOD.replace('in = { table = "$.tables.raw" }', f'in = {{ table = "{long_ref}" }}')
+    report = validate_text(flow)
+    static = report.by_category("static")
+    assert any(i.reason == "BAD_REFERENCE" for i in static), report.issues

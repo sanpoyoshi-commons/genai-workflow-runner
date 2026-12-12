@@ -7,6 +7,7 @@
 - リクエスト : POST {endpoint} body={inputs[, sessionId]} ヘッダ x-api-key + x-user-id
 - 同期       : {outputs[, artifacts]}
 - 非同期     : 202 → {request_id, status_url} を COMPLETED/ERROR までアダプタ内でポーリング
+               （status_url は endpoint と同じオリジンに限る。外れたら資格情報を送る前に打ち切る）
 gwr は無常駐ステートレスなので外部キューを持たず、同期 /invoke 内でポーリングを完結させる。
 """
 
@@ -16,7 +17,7 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 from gwr.adapters.transport import HttpResponse, HttpTransport, assert_public_https
 from gwr.adapters.usage import normalize_usage
@@ -40,6 +41,54 @@ _MIME_BY_EXT = {
     ".txt": "text/plain",
     ".json": "application/json",
 }
+
+
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _origin(url: str) -> tuple[str, str, int] | None:
+    """(scheme, hostname, port) を返す。port は既定値で補う。読めないときは None。
+
+    不正なポート（範囲外・数字でない）で urlparse が投げる ValueError も None に畳む。
+    """
+    try:
+        parsed = urlparse(url)
+        scheme = parsed.scheme.lower()
+        host = parsed.hostname  # 小文字化済み
+        port = parsed.port
+    except ValueError:
+        return None
+    if not scheme or not host:
+        return None
+    if port is None:
+        port = _DEFAULT_PORTS.get(scheme)
+        if port is None:
+            return None
+    return scheme, host, port
+
+
+_MAX_ORIGIN_DETAIL = 200
+
+
+def _origin_detail(url: str) -> str:
+    """ログ向けに `scheme://host[:port]` だけを返す（userinfo・パス・クエリは落とす）。
+
+    宛先が委譲先の返した値なので、資格情報やトークン入りのクエリが混ざりうる。
+    印字できる文字だけを残し、長さも切り詰める。読めないときは `?` を返す。
+    """
+    try:
+        parsed = urlparse(url)
+        scheme = parsed.scheme.lower()
+        host = parsed.hostname or ""
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+    except ValueError:
+        return "?"
+    text = f"{scheme}://{host}" + (f":{port}" if port is not None else "")
+    text = "".join(ch for ch in text if ch.isprintable() and not ch.isspace())
+    return text[:_MAX_ORIGIN_DETAIL] or "?"
 
 
 class EnvelopeError(Exception):
@@ -185,7 +234,7 @@ class EnvelopeClient:
         status_url = initial.get("status_url")
         if not status_url:
             raise EnvelopeError("ASYNC_NO_STATUS_URL")
-        url = urljoin(endpoint, status_url)
+        url = self._resolve_status_url(endpoint, str(status_url))
         for attempt in range(self.max_poll_attempts):
             self.sleep(self.backoff[min(attempt, len(self.backoff) - 1)])
             resp = self.transport.request("GET", url, headers=headers)
@@ -198,6 +247,24 @@ class EnvelopeClient:
             if status == ERROR:
                 self._raise_error(data)
         raise EnvelopeError("POLL_TIMEOUT", f"attempts={self.max_poll_attempts}")
+
+    def _resolve_status_url(self, endpoint: str, status_url: str) -> str:
+        """status_url を endpoint 基準で解決し、endpoint と同じオリジンであることを確かめる。
+
+        ポーリングには invoke と同じ資格情報入りのヘッダ（x-api-key・x-user-id・Bearer）を
+        載せる。委譲先が返す値をそのまま宛先にすると、内部宛（メタデータ・管理画面）や
+        別ホストへ資格情報付きで要求が飛ぶ。そこで scheme・ホスト・ポート（既定値を補う）が
+        endpoint と一致する宛先に限り、外れたら何も送らずに打ち切る。相対パスは常に通る。
+        """
+        url = urljoin(endpoint, status_url)
+        expected = _origin(endpoint)
+        if expected is None or _origin(url) != expected:
+            raise EnvelopeError(
+                "ENDPOINT_STATUS_URL_FOREIGN", f"status_origin={_origin_detail(url)}"
+            )
+        # 同一オリジンなら endpoint と同じ判定になるが、宛先検証の最終段として残す。
+        assert_public_https(url, allow_insecure=self.allow_insecure)
+        return url
 
     def _finalize(self, data: dict[str, Any]) -> EnvelopeResult:
         if data.get("status") == ERROR:

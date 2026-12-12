@@ -4,7 +4,9 @@ import pytest
 
 from gwr.envelope import Envelope
 from gwr.expr import (
+    MAX_REFERENCE_LEN,
     ExprError,
+    _compiled_jmespath,
     _referenced_slots_subset,
     compile_condition,
     compile_reference,
@@ -41,6 +43,52 @@ def test_resolve_array_projection():
 def test_compile_reference_rejects_bad_jmespath():
     with pytest.raises(ExprError):
         compile_reference("$.[[[bad")
+
+
+def _reference_of_length(n: int) -> str:
+    """構文として正しく、長さがちょうど n 文字の参照式（`$.vars.x.a.a...`）。"""
+    ref = "$.vars.x"
+    ref += ".a" * ((n - len(ref)) // 2)
+    if len(ref) < n:
+        ref = ref[:-1] + "ab"
+    assert len(ref) == n
+    return ref
+
+
+def test_resolve_rejects_reference_over_length_limit():
+    with pytest.raises(ExprError, match="長すぎる"):
+        resolve(_reference_of_length(MAX_REFERENCE_LEN + 1), _env())
+
+
+def test_compile_reference_rejects_reference_over_length_limit():
+    with pytest.raises(ExprError, match="長すぎる"):
+        compile_reference(_reference_of_length(MAX_REFERENCE_LEN + 1))
+
+
+def test_reference_at_length_limit_is_accepted():
+    ref = _reference_of_length(MAX_REFERENCE_LEN)
+    compile_reference(ref)
+    assert resolve(ref, _env()) is None
+
+
+def test_reference_over_length_limit_is_not_cached():
+    # 数十 KB の参照。コンパイルより前に落とすので、キャッシュに何も残らない。
+    ref = _reference_of_length(32 * 1024)
+    before = _compiled_jmespath.cache_info()
+    for call in (compile_reference, lambda r: resolve(r, _env())):
+        with pytest.raises(ExprError):
+            call(ref)
+    after = _compiled_jmespath.cache_info()
+    assert after.currsize == before.currsize
+    assert after.misses == before.misses
+    assert after.hits == before.hits
+
+
+def test_reference_length_error_does_not_echo_the_reference():
+    ref = _reference_of_length(32 * 1024)
+    with pytest.raises(ExprError) as excinfo:
+        compile_reference(ref)
+    assert len(str(excinfo.value)) < 200
 
 
 # --- CEL evaluate -------------------------------------------------------
@@ -121,3 +169,95 @@ def test_evaluate_non_bool_rejected():
 def test_compile_condition_rejects_uncompilable():
     with pytest.raises(ExprError):
         compile_condition("vars.n ==")
+
+
+# --- 許可リストは構文木で判定する（2026-12-05 の決定） --------------------------
+@pytest.mark.parametrize(
+    "when",
+    [
+        "map (vars.n) == 1",
+        "map\n(vars.n) == 1",
+        "map//c\n(vars.n) == 1",
+        'matches ("a", ".*")',
+        'vars.name.matches (".*")',
+        "[1].map (x, x) == [1]",
+        "[1].map\n(x, x) == [1]",
+        "[1].filter//c\n(x, x > 0) == [1]",
+        "[1].all (x, x > 0)",
+        "[1].exists (x, x > 0)",
+        "[1].exists_one (x, x > 0)",
+        ".danger (1)",
+    ],
+)
+def test_forbidden_call_with_whitespace_or_comment_rejected(when):
+    # 名前と "(" の間に空白・改行・コメントを挟んでも、呼び出しとして検出して拒否する。
+    with pytest.raises(ExprError, match="禁止された関数呼び出し"):
+        compile_condition(when)
+
+
+@pytest.mark.parametrize(
+    "when",
+    [
+        "size ($.vars.name) > 0",
+        "len\n($.tables.summary.data) == 1",
+        'vars.name.endsWith (".xlsx")',
+        "int ( vars.n ) == 3",
+    ],
+)
+def test_allowed_call_with_whitespace_passes(when):
+    assert evaluate(when, _env()) is True
+
+
+def test_identifier_named_like_macro_is_not_a_call():
+    # 関数呼び出しでない識別子（map という名前の変数）は許可リストの対象外。
+    env = Envelope()
+    env.set("vars.map", 1)
+    assert evaluate("vars.map == 1", env) is True
+
+
+# --- タイムアウト後に残る評価スレッドの上限 ------------------------------------
+class _BlockingProgram:
+    def __init__(self, gate):
+        self.gate = gate
+
+    def evaluate(self, ctx):
+        self.gate.wait(5)
+        return True
+
+
+def test_abandoned_eval_threads_are_capped(monkeypatch):
+    import threading
+
+    from gwr import expr
+
+    gate = threading.Event()
+    monkeypatch.setattr(expr, "EVAL_TIMEOUT_SEC", 0.05)
+    monkeypatch.setattr(expr, "MAX_ABANDONED_EVALS", 2)
+    monkeypatch.setattr(expr, "_abandoned", set())
+    monkeypatch.setattr(expr, "compile_condition", lambda when: _BlockingProgram(gate))
+    try:
+        for _ in range(2):
+            with pytest.raises(ExprError, match="タイムアウト"):
+                expr.evaluate("vars.n == 3", _env())
+        # 上限に達したら、新しい評価はスレッドを起こさず即座に拒否する。
+        before = threading.active_count()
+        with pytest.raises(ExprError, match="評価スレッドが上限"):
+            expr.evaluate("vars.n == 3", _env())
+        assert threading.active_count() == before
+    finally:
+        gate.set()
+    for t in list(expr._abandoned):
+        t.join(5)
+    # 放置スレッドが終われば、また評価できる。
+    monkeypatch.setattr(expr, "compile_condition", lambda when: _BlockingProgram(gate))
+    assert expr.evaluate("vars.n == 3", _env()) is True
+
+
+def test_call_node_without_name_is_rejected_fail_closed():
+    # 呼び出し規則なのに名前の位置が識別子でない木は、判定不能として拒否する。
+    from lark import Tree
+
+    from gwr.expr import _called_names
+
+    with pytest.raises(ExprError, match="判定できない"):
+        _called_names(Tree("ident_arg", []))

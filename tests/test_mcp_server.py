@@ -310,6 +310,49 @@ def test_dry_run_never_imports_the_http_transport_layer(monkeypatch, no_network)
     assert "gwr.adapters.transport" not in sys.modules
 
 
+# --- dry_run の時間上限は待つのをやめるだけでなく実行も止める -------------
+SELF_LOOP_FLOW = """version = "1"
+
+[[steps]]
+id = "ask"
+type = "llm"
+in = { question = "x" }
+out = "vars.msg"
+next = "ask"
+
+[[outputs]]
+key = "msg"
+from = "$.vars.msg"
+type = "text"
+"""
+
+
+def test_dry_run_timeout_also_stops_the_worker(monkeypatch):
+    """打ち切りを返した後に、裏でフローが走り続けて委譲を呼び続けないこと。"""
+    import time
+
+    from gwr import mcp_server
+    from gwr.adapters.fakes import FakeLLMAdapter
+
+    class CountingLLM(FakeLLMAdapter):
+        def predict(self, request):  # noqa: ANN001
+            time.sleep(0.005)
+            return super().predict(request)
+
+    llm = CountingLLM()
+    original = mcp_server._fake_adapters
+    monkeypatch.setattr(mcp_server, "_fake_adapters", lambda: {**original(), "llm": llm})
+    monkeypatch.setattr(mcp_server, "DRY_RUN_TIMEOUT_SECONDS", 0.2)
+
+    with pytest.raises(ToolError, match="0.2 秒"):
+        call("gwr_dry_run", {"flow_toml": SELF_LOOP_FLOW, "inputs": {}})
+
+    time.sleep(0.1)  # 最後の呼び出しが終わるのを待つ
+    settled = len(llm.calls)
+    time.sleep(0.3)
+    assert len(llm.calls) == settled, "打ち切り後も Fake LLM が呼ばれ続けている"
+
+
 # --- 式評価の既存制限が MCP 経由でも効く（Step 4-4） ---------------------
 def _flow_with_when(when: str) -> str:
     return f"""version = "1"

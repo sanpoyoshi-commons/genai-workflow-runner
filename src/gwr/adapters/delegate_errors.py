@@ -6,7 +6,7 @@
 ノード層で `NodeError` に包めば `Runner` が `RunnerError` へ載せ替え、`error.reason` と
 利用者向けの日本語メッセージが確実に返る。
 
-**何を落とすか。** 委譲先由来のコードは 13 種あるが、そのまま公開の体系へ入れない。
+**何を落とすか。** 委譲先由来のコードは 14 種あるが、そのまま公開の体系へ入れない。
 **利用者・運用者が何をすれば直るか**の 4 つに畳む。
 
 | 畳み先 | 誰が直すか |
@@ -30,7 +30,7 @@ from gwr.adapters.envelope_client import EnvelopeError
 from gwr.adapters.transport import TransportError
 from gwr.nodes.base import NodeError
 
-# 接続先の設定誤り（SSRF ガードが弾いたものを含む）。
+# 接続先の設定誤り（SSRF ガードが弾いたもの、別オリジンの status_url を含む）。
 _ENDPOINT_PREFIX = "ENDPOINT_"
 # 委譲先の認証（オンプレ版の Keycloak トークン取得）。
 _AUTH_PREFIX = "KEYCLOAK_"

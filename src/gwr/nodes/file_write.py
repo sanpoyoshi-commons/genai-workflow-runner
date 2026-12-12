@@ -76,7 +76,12 @@ class FileWriteNode(Node):
             if fmt == "csv":
                 buf.write(df.to_csv(index=False).encode("utf-8"))
             else:
-                df.to_excel(buf, index=False, engine="openpyxl")
+                try:
+                    df.to_excel(buf, index=False, engine="openpyxl")
+                except Exception as e:  # noqa: BLE001 — openpyxl の失敗を理由コードへ集約
+                    # 例 制御文字を含むセルの IllegalCharacterError。メッセージにセル値が
+                    # 入るため、型名だけを残す。
+                    raise NodeError("FILE_WRITE_ERROR", type(e).__name__) from e
             raw = buf.getvalue()
 
         contents = base64.b64encode(raw).decode("ascii")

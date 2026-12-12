@@ -98,12 +98,13 @@ uv run gwr validate examples/poc.toml --json
 | `BRANCH_ELSE_UNRESOLVED` | `static` | `error` | `else` の飛び先 `id` が存在しない（`detail` ＝ 飛び先）。 | 実在する step の `id` か `"__end__"` にする。 |
 | `FOREACH_MISSING_REF` | `static` | `error` | `foreach` step に反復元の `foreach` 参照が無い。 | `foreach = "$.tables.raw.data"` のように配列を指す参照を足す。 |
 | `FOREACH_BODY_UNRESOLVED` | `static` | `error` | `body` に挙げた `id` が存在しない（`detail` ＝ その `id`）。 | `body` の各 `id` を実在する step の `id` に直す。body の step は同じ `[[steps]]` 列に並べて書く。 |
-| `BAD_REFERENCE` | `static` | `error` | `in` の `$.` 参照が JMESPath として不正（`detail` ＝ 理由）。 | 非 ASCII や記号を含むキーは二重引用符で囲む（例 `$.tables.t.data[0]."売上"`）。 |
+| `BAD_REFERENCE` | `static` | `error` | `in` の `$.` 参照が JMESPath として不正、または 2048 文字を超える（`detail` ＝ 理由）。 | 非 ASCII や記号を含むキーは二重引用符で囲む（例 `$.tables.t.data[0]."売上"`）。 |
 | `TEXT_FORMAT_SPREADSHEET_NAME` | `static` | `error` | `file.write` の `format = "text"` と、表計算ソフトが開く `name` の組み合わせ（`detail` ＝ その `name`）。`text` は数式インジェクション無害化をしないため、無害化されていない内容が数式として解釈され得る。 | 表を出すなら `format = "csv"` / `"xlsx"` にする（そちらは無害化される）。文字列をそのまま出すなら `name` の拡張子を `.toml` / `.md` / `.txt` など表計算ソフトが開かないものにする。対象の拡張子は `.csv` / `.tsv` / `.xls` / `.xlsx` / `.xlsm` / `.slk` / `.dif`。 |
 | `READ_BEFORE_WRITE` | `dataflow` | `error` | 読もうとしたスロットを、上流のどの step も書いていない（`detail` ＝ スロット）。 | その `in` が読むスロットを、上流いずれかの step の `out` で書く。綴り誤りが最多。`[[inputs]]` 由来なら `files.<key>` / `vars.<key>`。 |
 | `OUTPUT_READ_BEFORE_WRITE` | `dataflow` | `error` | `[[outputs]]` の `from` が書かれていない（`detail` ＝ スロット、`step_id` は `"outputs"`）。 | `from` の綴りを直すか、そのスロットを `out` で書く step を足す。 |
 | `TYPE_MISMATCH` | `type` | `error` | `in` に渡した型がノードの要求と違う（`detail` ＝ `スロット:実型 != 引数名 requires 要求型`）。 | 要求型のスロットを渡す。`TableRef` が要るなら `file.load` / `file.transform` の出力を、`FileRef` が要るなら `file` 入力か `file.write` の出力を渡す。 |
-| `TOML_PARSE_ERROR` | `static` | `error` | TOML として読めない（`--json` 時のみ。`detail` ＝ 位置つきメッセージ、`step_id` は `null`）。 | `detail` の行・列を直す。非 ASCII のベアキーは不可（`"売上" = ...` と引用する）。 |
+| `TOML_PARSE_ERROR` | `static` | `error` | TOML として読めない（`--json` 時のみ。`detail` ＝ 位置つきメッセージ、`step_id` は `null`。入れ子が深すぎる場合は `detail` ＝ `RecursionError`）。 | `detail` の行・列を直す。配列・表の入れ子を浅くする。非 ASCII のベアキーは不可（`"売上" = ...` と引用する）。 |
+| `SCHEMA_INVALID` | `static` | `error` | TOML としては読めるが、フローの形が崩れている（`steps` が配列でない、`id` が文字列でない、`[[inputs]]` に `key` が無いなど。`--json` 時のみ。`detail` ＝ 例外の型名か入力契約の理由コード、`step_id` は `null`）。 | 表であるべき所を `[[steps]]` / `[[inputs]]` / `[[outputs]]` の表の配列にし、`id` / `type` / `key` を文字列で書く（[フロー TOML](flow-toml.md)）。 |
 | `FILE_UNREADABLE` | `static` | `error` | ファイルを開けない / UTF-8 で読めない（`--json` 時のみ。`step_id` は `null`）。 | パスと文字コードを確認する。 |
 | `JUDGE_QUESTIONS_MISSING` | `static` | `error` | `judge` に `questions` が無い、または空。 | `[steps.questions.<名前>]` を 1 つ以上書く。問いが無ければ判定するものが無い（[ノード → judge](nodes.md#judge)）。 |
 | `JUDGE_QUESTIONS_TOO_MANY` | `static` | `error` | 問いが 16 個を超えた（`detail` ＝ 件数と上限）。 | 問いを減らすか、`judge` step を分ける。委譲先は問いの数だけ逐次に推論するため上限がある。 |
@@ -188,6 +189,8 @@ uv run gwr mcp
 `gwr_dry_run` は委譲アダプタを **Fake に固定**しており、`GWR_LLM_ENDPOINT` などが
 設定済みの環境でも実エンドポイントへは接続しません。`artifacts_meta` は名前・バイト数・
 行列数のメタだけで、ファイル本体は返しません。実行全体の上限は 60 秒です。
+上限を超えると打ち切りの旨を返し、実行そのものも次の反復・次のノード呼び出しの前で止まります
+（呼び出し中のノードは最後まで待ちます。応答を返した後に裏で走り続けることはありません）。
 `type = "file"` の `[[inputs]]` を持つフローは実ファイルが必要なため `gwr_dry_run` の
 対象外で、その旨を返します（検証は `gwr_validate` が本文だけで完結します）。
 
@@ -249,11 +252,33 @@ uv run gwr serve examples/poc.toml --host 0.0.0.0 --port 8000
 | メソッド・パス | 用途 |
 |---|---|
 | `POST /invoke` | `{inputs: {...}} → {outputs, artifacts}`。本体。 |
+| `GET /invoke/status/{token}` | `Idempotency-Key` 付きの `/invoke` が 202 で返した `status_url`。 |
 | `GET /ui-spec` | リクエスト形式 JSON（`ui-spec` と同じ）。 |
 | `GET /healthz` | `{status: "ok"}`。 |
 
 - 環境変数 `GWR_API_KEY` を設定すると、源内OSS の Web の ExApp 呼び出しと同じ `x-api-key`
-  ヘッダを検証します（不一致は 401）。未設定なら認証なし（ローカル確認用）。
+  ヘッダを検証します（不一致は 401）。キーの検証は本文を読む前に行います。
+- `GWR_API_KEY` が未設定または空のときは、ループバック（`127.0.0.1` / `::1` / `localhost`）
+  でだけ認証なしで待受けます（ローカル確認用）。それ以外の `--host` では起動を拒否します。
+- `/invoke` の本文の上限は `GWR_MAX_BODY_BYTES`（既定 32 MiB）。超えると 413 を返します。
+  ファイルは base64 で本文に入るため、元の大きさの約 4/3 として見積もってください。
+- `/invoke` の締切は `GWR_INVOKE_TIMEOUT`（秒、既定 25）。締切を過ぎると待つのをやめ、
+  `RUN_DEADLINE_EXCEEDED` のエラー応答（HTTP 200）を返します。呼び出し側（源内OSS の Web の
+  worker）は既定 30 秒で待つのをやめて同じ入力で送り直すため、締切はそれより短くしてください。
+  裏で走っている実行は、次のノードの前で止まります（呼び出し中のノードは中断しません）。
+- 同時に走らせる `/invoke` の上限は `GWR_MAX_CONCURRENT_INVOKES`（既定 8）。締切で待つのを
+  やめた後も裏で走っている実行を含めて数え、上限に達していれば 503 を返します。
+- `/healthz` は `/invoke` と別に応答します（`/invoke` が上限まで詰まっていても応答します）。
+- `Idempotency-Key` ヘッダ（英数字と `._:-`、128 文字まで）付きの `/invoke` は、締切を過ぎても
+  実行を止めません。締切までに終われば 200 で結果を、終わらなければ
+  `202 {status: "IN_PROGRESS", status_url, request_id}` を返します。同じキーの送り直しには
+  同じ実行を返し（実行を重ねない）、同じキーで入力が違えば 409 を返します。
+  - `status_url`（`GET`、`x-api-key` を検証）は `{status: "IN_PROGRESS"}` か
+    `{status: "COMPLETED", outputs, artifacts}` を返します。フローの失敗も、同期の応答と同じく
+    `error` 付きの COMPLETED です。
+  - 実行の締切は `GWR_ASYNC_INVOKE_TIMEOUT`（秒、既定 3600）。終わった結果は
+    `GWR_ASYNC_RESULT_TTL`（秒、既定 3600）・最大 256 件まで読めます。
+  - 記録はメモリにだけ置きます。gwr を再起動すると消え、`status_url` は 404 になります。
 - 起動時に全フローを `validate` し、不合格なら起動を拒否します（fail-closed）。
 - LLM / RAG / CI の実委譲は `run` と同じ `GWR_*_ENDPOINT` 系の環境変数で切り替えます。
 

@@ -259,3 +259,49 @@ def test_startup_endpoint_error_is_one_line_not_a_traceback(monkeypatch, capsys)
     assert err.splitlines()[0].startswith("委譲先に接続できません: ENDPOINT_NOT_HTTPS")
     assert "10.0.0.5" in err  # 運用者が直すために必要
     assert "Traceback" not in err
+
+
+# --- serve：キー無しでの公開待受を拒否する（2026-12-05 の決定） ------------------
+
+_POC = str(Path(__file__).resolve().parents[1] / "examples" / "poc.toml")
+
+
+def _fake_uvicorn(monkeypatch):
+    import sys
+    import types
+
+    calls: list[dict] = []
+    fake = types.ModuleType("uvicorn")
+    fake.run = lambda app, **kw: calls.append(kw)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "uvicorn", fake)
+    return calls
+
+
+def test_serve_refuses_public_host_without_api_key(monkeypatch, capsys):
+    calls = _fake_uvicorn(monkeypatch)
+    monkeypatch.delenv("GWR_API_KEY", raising=False)
+    assert main(["serve", _POC, "--host", "0.0.0.0"]) != 0
+    assert calls == []
+    assert "GWR_API_KEY" in capsys.readouterr().err
+
+
+def test_serve_refuses_public_host_with_empty_api_key(monkeypatch):
+    calls = _fake_uvicorn(monkeypatch)
+    monkeypatch.setenv("GWR_API_KEY", "")
+    assert main(["serve", _POC, "--host", "0.0.0.0"]) != 0
+    assert calls == []
+
+
+def test_serve_allows_loopback_without_api_key(monkeypatch, capsys):
+    calls = _fake_uvicorn(monkeypatch)
+    monkeypatch.delenv("GWR_API_KEY", raising=False)
+    assert main(["serve", _POC]) == 0
+    assert calls and calls[0]["host"] == "127.0.0.1"
+    assert "認証なし" in capsys.readouterr().err
+
+
+def test_serve_public_host_with_api_key_starts(monkeypatch):
+    calls = _fake_uvicorn(monkeypatch)
+    monkeypatch.setenv("GWR_API_KEY", "k")
+    assert main(["serve", _POC, "--host", "0.0.0.0"]) == 0
+    assert calls[0]["host"] == "0.0.0.0"

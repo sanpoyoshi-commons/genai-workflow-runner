@@ -101,9 +101,14 @@ out = "tables.raw"                # 書く（$. なし）
 `vars.<key>`**。`key = "data"` の file 入力なら `$.files.data` で読めます。
 
 **`required = true` は「値が入っていること」を見ます**（キーの存在ではありません）。
-キーが無ければ `REQUIRED_MISSING`、空文字や空白のみ（半角/全角スペース・タブ・改行）なら
+キーが無ければ（値が `null` でも）`REQUIRED_MISSING`、空文字や空白のみ（半角/全角スペース・タブ・改行）なら
 `REQUIRED_EMPTY` で実行時に止まります。どちらも実行時エラーで、`validate` の理由コードとは
 別系統です（`validate` は入力値を見ません）。
+
+送られた値は宣言した `type` とも照合します。`number` に数値化できない値（`NaN`・`inf`・真偽値を含む）は
+`NOT_NUMERIC`、文字列であるべき項目に配列などが来たら `INVALID_TYPE`、`select` / `radio` /
+`checkbox` に `items` にない値が来たら `NOT_IN_ITEMS` です。`items` は値の並び（`["a", "b"]`）か
+`value` を持つ表の並びで書きます。
 
 > `$.` で始まらない `in` の値はリテラルとして渡ります（例 `in = { question = "データが空です" }`）。
 
@@ -321,9 +326,12 @@ in = { text  = "$.vars.docs[0].content" }
 in = { v     = '$.tables.t.data[0]."売上"' }   # 非 ASCII キーは二重引用符で囲む
 ```
 
+- 制限：**参照式は `$.` を含めて 2048 文字以内**。超えると `BAD_REFERENCE`。
+
 ### 条件（CEL）
 
-**`when` で呼べる関数は次の 10 個だけ**です。これ以外を書くと `BRANCH_WHEN_UNCOMPILABLE`。
+**`when` で呼べる関数は次の 10 個だけ**です。これ以外の関数・メソッドを呼ぶと `BRANCH_WHEN_UNCOMPILABLE`。
+名前と `(` の間に空白・改行・コメントを挟んでも同じ扱いです（式の構文で判定します）。
 
 ```
 len  size  int  double  string  bool  has  startsWith  endsWith  contains
@@ -331,7 +339,10 @@ len  size  int  double  string  bool  has  startsWith  endsWith  contains
 
 - **`matches`（正規表現）は使えません。** ReDoS 回避のため意図的に除外しています。
   文字列判定は `startsWith` / `endsWith` / `contains` で書きます。
-- 制限：**式は 500 文字以内 / 括弧のネストは 32 まで / 評価タイムアウト 2.0 秒**。
+- **マクロ `map` / `filter` / `all` / `exists` / `exists_one` も使えません**（同じく `BRANCH_WHEN_UNCOMPILABLE`）。
+- 制限：**式は 500 文字以内 / 括弧のネストは 32 まで**。
+- 評価が 2.0 秒を超えると、その時点で打ち切ってエラーにします。ただし裏の評価処理は止まらずに残ります。
+  残っている評価が 4 件に達している間は、新しい `when` の評価は即座にエラーになります。重い式は書かないでください。
 - **bool 以外を返すとエラー**です。`when = "$.vars.n"` は不可、`when = "$.vars.n > 0"` と書きます。
 
 ```toml
@@ -397,12 +408,13 @@ out = "vars.msg"
 | `BRANCH_ELSE_UNRESOLVED` | 実在する step の `id` か `"__end__"` にする。 |
 | `FOREACH_MISSING_REF` | `foreach = "$.vars.items"` のように配列を指す参照を足す。 |
 | `FOREACH_BODY_UNRESOLVED` | `body` の `id` を実在する step の `id` に直す。 |
-| `BAD_REFERENCE` | 非 ASCII や記号を含むキーを二重引用符で囲む（`$.tables.t.data[0]."売上"`）。 |
+| `BAD_REFERENCE` | 非 ASCII や記号を含むキーを二重引用符で囲む（`$.tables.t.data[0]."売上"`）。参照式は 2048 文字以内にする。 |
 | `TEXT_FORMAT_SPREADSHEET_NAME` | `file.write` の `format = "text"` に、表計算ソフトが開く `name` を付けている（`detail` ＝ その `name`）。`text` は無害化しない。表を出すなら `format = "csv"` / `"xlsx"` に、文字列をそのまま出すなら `name` を `.toml` / `.md` / `.txt` 等にする。対象＝`.csv` `.tsv` `.xls` `.xlsx` `.xlsm` `.slk` `.dif`。 |
 | `READ_BEFORE_WRITE` | **その `in` が読むスロットを、上流いずれかの step の `out` で書く。** 綴り誤りが最多。`[[inputs]]` 由来なら `files.<key>` / `vars.<key>`。 |
 | `OUTPUT_READ_BEFORE_WRITE` | `[[outputs]]` の `from` の綴りを直すか、そのスロットを書く step を足す。 |
 | `TYPE_MISMATCH` | 要求型のスロットを渡す。`TableRef` が要るなら `file.load` / `file.transform` の出力、`FileRef` が要るなら `file` 入力か `file.write` の出力。 |
-| `TOML_PARSE_ERROR` | `detail` の行・列を直す。非 ASCII のベアキーは不可。 |
+| `TOML_PARSE_ERROR` | `detail` の行・列を直す。非 ASCII のベアキーは不可。`detail` が `RecursionError` なら入れ子を浅くする。 |
+| `SCHEMA_INVALID` | フローの形を直す。`[[steps]]` / `[[inputs]]` / `[[outputs]]` は表の配列、`id` / `type` / `key` は文字列。 |
 | `FILE_UNREADABLE` | パスと文字コードを確認する。 |
 | `JUDGE_QUESTIONS_MISSING` | `[steps.questions.<名前>]` を 1 つ以上書く。 |
 | `JUDGE_QUESTIONS_TOO_MANY` | 問いを 16 個以内にする。多いなら `judge` step を分ける。 |

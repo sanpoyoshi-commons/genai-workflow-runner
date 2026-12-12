@@ -38,9 +38,12 @@ _USER_MESSAGES = {
     "ABOVE_MAX": "入力値が上限を超えています。",
     "TOO_SHORT": "入力が短すぎます。",
     "TOO_LONG": "入力が長すぎます。",
+    "INVALID_TYPE": "入力の形式が正しくありません。",
+    "NOT_IN_ITEMS": "選択肢にない値が入力されています。",
     "ROW_LIMIT_EXCEEDED": "ファイルの行数が上限を超えています。",
     "FILE_PARSE_ERROR": "ファイルを読み込めませんでした。",
     "FILE_DECODE_ERROR": "ファイルを読み込めませんでした。",
+    "FILE_WRITE_ERROR": "ファイルを書き出せませんでした。",
     # 委譲先（LLM / RAG / Code Interpreter）の失敗。利用者が取る行動で 4 つに分けている
     # （再実行で直るのか、管理者へ連絡すべきか）。設定値そのものは文言に出さない。
     "DELEGATE_ENDPOINT_INVALID": (
@@ -54,6 +57,10 @@ _USER_MESSAGES = {
     "DELEGATE_FAILED": (
         "外部サービスの呼び出しに失敗しました。時間をおいて再実行し、"
         "続く場合は管理者に連絡してください。"
+    ),
+    # 呼び出し側が締切を渡したときだけ出る（既定の invoke は締切なし）。
+    "RUN_DEADLINE_EXCEEDED": (
+        "処理が制限時間内に終わりませんでした。入力を小さくして再実行してください。"
     ),
 }
 
@@ -112,16 +119,41 @@ class WorkflowApp:
     def validate(self) -> ValidationReport:
         return validate_flow(self.flow, self.runner.registry)
 
-    def invoke(self, request_inputs: dict[str, Any]) -> dict[str, Any]:
-        """源内OSS のリクエスト inputs → 源内OSS のレスポンス {outputs, artifacts}。"""
+    def invoke(
+        self, request_inputs: dict[str, Any], *, deadline: float | None = None
+    ) -> dict[str, Any]:
+        """源内OSS のリクエスト inputs → 源内OSS のレスポンス {outputs, artifacts}。
+
+        `deadline` は `time.monotonic()` の値。過ぎると RUN_DEADLINE_EXCEEDED の
+        エラー応答を返す。既定（None）は締切なし。
+        """
         env = Envelope()
-        ctx = NodeContext(config=self.config_factory, adapters=self.adapters, emit=self.emit)
+        ctx = NodeContext(
+            config=self.config_factory,
+            adapters=self.adapters,
+            emit=self.emit,
+            deadline=deadline,
+        )
         try:
-            bind_inputs(self.inputs, request_inputs, env)
-            self.runner.run(self.steps, env, ctx)
-            return bind_outputs(self.outputs, env)
+            try:
+                bind_inputs(self.inputs, request_inputs, env)
+                self.runner.run(self.steps, env, ctx)
+                return bind_outputs(self.outputs, env)
+            except (ContractError, RunnerError):
+                raise
+            except Exception as e:  # noqa: BLE001 — 最後の受け皿。HTTP 500 にしない
+                # 例外のメッセージには入力値が入りうるため、型名だけを detail に残す
+                # （detail は応答に載らない）。
+                raise RunnerError("INTERNAL_ERROR", detail=type(e).__name__) from e
         except (ContractError, RunnerError) as e:
             return self._error_response(e)
+
+    def deadline_exceeded_response(self) -> dict[str, Any]:
+        """締切切れの応答（RUN_DEADLINE_EXCEEDED）。
+
+        実行を待ちきれずに打ち切った呼び出し側（HTTP 層など）が、invoke と同じ形で返す用。
+        """
+        return self._error_response(RunnerError("RUN_DEADLINE_EXCEEDED"))
 
     def _error_response(self, error: ContractError | RunnerError) -> dict[str, Any]:
         reason = getattr(error, "reason", "ERROR")

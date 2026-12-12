@@ -23,7 +23,16 @@ services:
     image: gwr-onpre:latest
     container_name: gwr          # worker からは http://gwr:8000 で到達（allowlist の host と一致）
     environment:
-      GWR_API_KEY: ${GWR_API_KEY:-}
+      # 必須。未設定なら compose が起動前にエラーで止める（空のまま渡すと認証が無効になるため）。
+      GWR_API_KEY: ${GWR_API_KEY:?GWR_API_KEY is required}
+      GWR_MAX_BODY_BYTES: ${GWR_MAX_BODY_BYTES:-}
+      # /invoke の締切（秒、既定 25）。呼び出し側の EXAPP_HTTP_TIMEOUT_MS より短くする。
+      GWR_INVOKE_TIMEOUT: ${GWR_INVOKE_TIMEOUT:-}
+      # 同時に走らせる /invoke の上限（既定 8。超えると 503）。
+      GWR_MAX_CONCURRENT_INVOKES: ${GWR_MAX_CONCURRENT_INVOKES:-}
+      # Idempotency-Key 付きの /invoke（202＋status_url）の締切と、結果を読める時間（秒、既定 3600）。
+      GWR_ASYNC_INVOKE_TIMEOUT: ${GWR_ASYNC_INVOKE_TIMEOUT:-}
+      GWR_ASYNC_RESULT_TTL: ${GWR_ASYNC_RESULT_TTL:-}
       GWR_FLOW: ${GWR_FLOW:-/app/examples/poc.toml}
       # 実 LLM 委譲（未設定なら Fake）。onpre は GWR_LLM_ENDPOINT=http://ollama:11434/v1/chat/completions
       # ＋ GWR_LLM_MODEL=<pull済モデル> ＋ GWR_LLM_ALLOW_INSECURE=true。

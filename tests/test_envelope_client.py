@@ -196,6 +196,107 @@ def test_async_poll_timeout():
     assert ei.value.reason == "POLL_TIMEOUT"
 
 
+# --- status_url の宛先検証 ----------------------------------------------
+# 委譲先が返す status_url へは、invoke と同じ資格情報入りのヘッダでポーリングする。
+# 宛先が endpoint と別オリジンなら、資格情報を送る前に打ち切る（SSRF・資格情報の流出対策）。
+_ENDPOINT = "https://api.example.com/ci"
+
+
+def _pending(status_url):
+    return HttpResponse(202, json.dumps({"status": "PENDING", "status_url": status_url}))
+
+
+@pytest.mark.parametrize(
+    "status_url",
+    [
+        "http://169.254.169.254/latest/meta-data/",  # クラウドのメタデータ
+        "https://169.254.169.254/latest/meta-data/",
+        "http://10.0.0.5:8080/admin",  # 内部宛
+        "https://10.0.0.5/admin",
+        "https://other-host.example/status/1",  # 別ホスト
+        "//other-host.example/status/1",  # スキーム相対の別ホスト
+        "http://api.example.com/status/1",  # http への格下げ
+        "https://api.example.com:8443/status/1",  # 同じホストの別ポート
+        "https://api.example.com:99999/status/1",  # 不正なポート
+        "https://api.example.com.evil.example/status/1",  # 接尾辞の偽装
+        "file:///etc/passwd",  # ホスト無し
+        "ftp://api.example.com/status/1",  # 既定ポートの無いスキーム
+    ],
+)
+def test_foreign_status_url_is_rejected_before_polling(status_url):
+    client, t = _client([_pending(status_url), _json_resp(200, {"status": "COMPLETED"})])
+    with pytest.raises(EnvelopeError) as ei:
+        client.invoke(
+            _ENDPOINT,
+            {"q": 1},
+            api_key="KEY",
+            user_id="u1",
+            extra_headers={"authorization": "Bearer TOKEN"},
+        )
+    assert ei.value.reason == "ENDPOINT_STATUS_URL_FOREIGN"
+    # 最初の POST だけで、資格情報付きの GET は一度も送っていない
+    assert [r["method"] for r in t.requests] == ["POST"]
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "status_url", "expected"),
+    [
+        (_ENDPOINT, "/status/123", "https://api.example.com/status/123"),
+        (_ENDPOINT, "status/123", "https://api.example.com/status/123"),
+        (_ENDPOINT, "https://api.example.com/status/1", "https://api.example.com/status/1"),
+        (
+            _ENDPOINT,
+            "https://api.example.com:443/status/1",
+            "https://api.example.com:443/status/1",
+        ),
+        (
+            "https://api.example.com:443/ci",
+            "https://api.example.com/status/1",
+            "https://api.example.com/status/1",
+        ),
+        (_ENDPOINT, "https://API.Example.com/status/1", "https://API.Example.com/status/1"),
+    ],
+)
+def test_same_origin_status_url_is_polled(endpoint, status_url, expected):
+    client, t = _client([_pending(status_url), _json_resp(200, {"status": "COMPLETED"})])
+    result = client.invoke(endpoint, {"q": 1}, api_key="KEY")
+    assert result.status == "COMPLETED"
+    assert t.requests[1]["method"] == "GET"
+    assert t.requests[1]["url"] == expected
+
+
+@pytest.mark.parametrize(
+    "status_url",
+    [
+        "http://10.0.0.6:11434/status/1",  # 別ホスト（内部宛）
+        "http://ollama:8080/status/1",  # 同じホストの別ポート
+        "https://ollama:11434/status/1",  # スキーム違い
+        "http://169.254.169.254/latest/meta-data/",
+    ],
+)
+def test_allow_insecure_still_rejects_foreign_origin(status_url):
+    t = FakeTransport([_pending(status_url), _json_resp(200, {"status": "COMPLETED"})])
+    client = EnvelopeClient(t, sleep=lambda _s: None, allow_insecure=True)
+    with pytest.raises(EnvelopeError) as ei:
+        client.invoke("http://ollama:11434/ci", {"q": 1}, api_key="KEY")
+    assert ei.value.reason == "ENDPOINT_STATUS_URL_FOREIGN"
+    assert [r["method"] for r in t.requests] == ["POST"]
+
+
+def test_allow_insecure_polls_same_origin_http():
+    t = FakeTransport([_pending("/status/1"), _json_resp(200, {"status": "COMPLETED"})])
+    client = EnvelopeClient(t, sleep=lambda _s: None, allow_insecure=True)
+    client.invoke("http://ollama:11434/ci", {"q": 1}, api_key="KEY")
+    assert t.requests[1]["url"] == "http://ollama:11434/status/1"
+
+
+def test_foreign_status_url_folds_to_endpoint_invalid():
+    """運用者が endpoint を委譲先の正規のオリジンに合わせれば直る種類の失敗として畳む。"""
+    from gwr.adapters.delegate_errors import classify
+
+    assert classify("ENDPOINT_STATUS_URL_FOREIGN") == "DELEGATE_ENDPOINT_INVALID"
+
+
 # --- エラー -------------------------------------------------------------
 def test_http_4xx_with_error_body():
     client, _ = _client([_json_resp(400, {"error": "Invalid request: input_text required"})])
@@ -235,3 +336,38 @@ def test_usage_metadata_list_gcp_and_aws():
 
 def test_usage_absent_returns_empty():
     assert normalize_usage({"outputs": "x"}) == {}
+
+
+@pytest.mark.parametrize(
+    ("status_url", "expected"),
+    [
+        (
+            "https://user:pass@evil.example:8443/s?token=SECRET#frag",
+            "status_origin=https://evil.example:8443",
+        ),
+        ("http://10.0.0.5/admin?x=SECRET", "status_origin=http://10.0.0.5"),
+        ("https://evil.example/" + "SECRET" * 5000, "status_origin=https://evil.example"),
+        ("https://api.example.com:99999/SECRET", "status_origin=https://api.example.com"),
+    ],
+    ids=["userinfo-query", "internal", "long-path", "bad-port"],
+)
+def test_foreign_status_url_detail_keeps_only_origin(status_url, expected):
+    # 打ち切りの詳細には宛先のオリジンだけを残し、資格情報・パス・クエリを載せない
+    client, _ = _client([_pending(status_url)])
+    with pytest.raises(EnvelopeError) as ei:
+        client.invoke(_ENDPOINT, {"q": 1}, api_key="KEY", user_id="u1")
+    assert ei.value.reason == "ENDPOINT_STATUS_URL_FOREIGN"
+    text = str(ei.value)
+    assert expected in text
+    assert "SECRET" not in text
+    assert "pass" not in text
+    assert len(text) < 400
+
+
+def test_foreign_status_url_detail_drops_control_characters():
+    client, _ = _client([_pending("https://evil.example x/\nSECRET")])
+    with pytest.raises(EnvelopeError) as ei:
+        client.invoke(_ENDPOINT, {"q": 1}, api_key="KEY", user_id="u1")
+    text = str(ei.value)
+    assert "SECRET" not in text
+    assert "\n" not in text and " " not in text

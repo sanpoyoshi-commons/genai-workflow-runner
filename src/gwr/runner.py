@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import copy
 import os
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -43,6 +44,13 @@ END = "__end__"
 # foreach の反復上限（無制限消費＝DoS 防止）。seq は `$.` 参照で入力由来になり得るため縛る。
 # 既定 1000・`GWR_MAX_FOREACH_ITEMS` で可変（file.load の行数上限と同方針・fail-closed）。
 DEFAULT_MAX_FOREACH_ITEMS = 1000
+
+# トップレベルの遷移数（branch・next によるジャンプを含む）の上限。無限ループの保険。
+# 「ステップ数 × 1000 + 1000」とこの絶対上限の小さい方を使う。比例分だけだと、フローの
+# 作り手が届かない step を水増しして上限を引き上げられるため、ステップ数に左右されない
+# 天井を設ける（2026-12-05 の決定）。foreach の body の実行はここでは数えない
+# （要素数は max_foreach_items が縛り、時間は締切が縛る）。
+MAX_STEP_TRANSITIONS = 10_000
 
 
 class RunnerError(Exception):
@@ -178,8 +186,9 @@ class Runner:
 
         pc = _next_unowned(steps, owned, 0)
         guard = 0
-        max_iters = len(steps) * 1000 + 1000  # 無限ループ保険
+        max_iters = min(len(steps) * 1000 + 1000, MAX_STEP_TRANSITIONS)  # 無限ループ保険
         while pc is not None and pc < len(steps):
+            _check_deadline(ctx, steps[pc].get("id", ""))
             guard += 1
             if guard > max_iters:
                 raise RunnerError(
@@ -238,6 +247,7 @@ class Runner:
                 "UNKNOWN_NODE_TYPE", step_id, detail=repr(step.get("type"))
             )
         inputs = {name: _resolve_input(ref, env) for name, ref in step.get("in", {}).items()}
+        _check_deadline(ctx, step_id)
         on_error = step.get("on_error", "fail")
         try:
             outputs = node.run(inputs, step, ctx)
@@ -259,6 +269,17 @@ class Runner:
                 )
                 return
             raise RunnerError(e.reason, step_id, detail=e.message) from e
+        except Exception as e:  # noqa: BLE001 — ノードの想定外の失敗を on_error に乗せる受け皿
+            # NodeError に包まれていない例外（ライブラリ由来など）。メッセージにはセル値が
+            # 入りうる（例 openpyxl の IllegalCharacterError）ため、detail は型名だけにする。
+            if on_error == "skip":
+                return
+            if on_error == "default":
+                self._write_outputs(
+                    step, {n: copy.deepcopy(step.get("default")) for n in _out_names(step)}, env
+                )
+                return
+            raise RunnerError("NODE_FAILED", step_id, detail=type(e).__name__) from e
         self._write_outputs(step, outputs, env)
 
     def _write_outputs(
@@ -302,6 +323,7 @@ class Runner:
         collected: list[Any] = []
 
         for item in seq:
+            _check_deadline(ctx, step.get("id", ""))
             # item は seq（Envelope 内の実体）への生参照。set は参照保存のため、別スロット
             # vars.<as> がそれをエイリアスしないよう明示コピーする。
             env.set(f"vars.{as_name}", copy.deepcopy(item))
@@ -492,6 +514,15 @@ class Runner:
             root = _root_slot(token)
             if root not in written:
                 report.add("dataflow", step.get("id", ""), "READ_BEFORE_WRITE", root)
+
+def _check_deadline(ctx: NodeContext, step_id: str) -> None:
+    """締切を過ぎていれば止める（締切なしなら何もしない）。
+
+    スレッドで走らせた実行を呼び出し側が打ち切ったとき、裏で走り続けないための止め所。
+    """
+    if ctx.deadline is not None and time.monotonic() >= ctx.deadline:
+        raise RunnerError("RUN_DEADLINE_EXCEEDED", step_id)
+
 
 # --- step グラフ補助 -----------------------------------------------------
 def _index_steps(steps: list[dict[str, Any]]) -> dict[str, int]:

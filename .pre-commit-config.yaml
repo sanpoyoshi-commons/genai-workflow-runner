@@ -24,7 +24,7 @@ repos:
       # 依存の既知脆弱性（uv.lock）。脆弱性検出で非0終了。docker 未導入ならスキップ。
       - id: osv-scanner
         name: osv-scanner (deps)
-        entry: bash -c 'if command -v docker >/dev/null 2>&1; then docker run --rm -v "$PWD":/src ghcr.io/google/osv-scanner:latest scan source -r /src; else echo "[pre-push] docker 未導入のため osv-scanner をスキップ"; fi'
+        entry: bash -c 'if command -v docker >/dev/null 2>&1; then docker run --rm -v "$PWD":/src ghcr.io/google/osv-scanner:v2.6.0@sha256:afd838850ac1a0fcc15ff4a041dc9ba11123c3f0d2666217a5f0fcf9222b55fa scan source -r /src; else echo "[pre-push] docker 未導入のため osv-scanner をスキップ"; fi'
         language: system
         pass_filenames: false
         stages: [pre-push]

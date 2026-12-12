@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -191,16 +192,56 @@ def _is_blank(value: Any) -> bool:
     return False
 
 
+# 値として文字列だけを受け取る type。源内OSS のフォームは文字列で送るので、
+# list / dict / 数値 / 真偽値が来るのは API 直叩きか送信側の不具合。長さ検査を
+# すり抜けられないよう、ここで型を照合する（2026-12-05 の決定）。
+_STRING_TYPES = frozenset({"text", "textarea", "select", "radio", "hidden"})
+
+
+def _coerce_number(inp: InputSpec, value: Any) -> int | float:
+    # bool は int の派生型で float(True) == 1.0 になり、変換後には見分けられない。
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise ContractError("NOT_NUMERIC", inp.key)
+    try:
+        num = float(value)
+    except (TypeError, ValueError) as e:
+        raise ContractError("NOT_NUMERIC", inp.key) from e
+    # NaN は min / max との比較が常に偽になり範囲検査をすり抜ける。Inf も数値として扱わない。
+    if not math.isfinite(num):
+        raise ContractError("NOT_NUMERIC", inp.key)
+    return int(num) if num.is_integer() else num
+
+
 def _coerce_scalar(inp: InputSpec, value: Any) -> Any:
     if inp.type == "number":
-        try:
-            num = float(value)
-        except (TypeError, ValueError) as e:
-            raise ContractError("NOT_NUMERIC", inp.key) from e
-        return int(num) if num.is_integer() else num
-    if inp.type == "checkbox" and isinstance(value, str):
-        return [v for v in value.split(",") if v != ""]  # 複数選択はカンマ区切り
+        return _coerce_number(inp, value)
+    if inp.type in _STRING_TYPES:
+        if not isinstance(value, str):
+            raise ContractError("INVALID_TYPE", inp.key)
+        return value
+    if inp.type == "checkbox":
+        if isinstance(value, str):
+            return [v for v in value.split(",") if v != ""]  # 複数選択はカンマ区切り
+        if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+            raise ContractError("INVALID_TYPE", inp.key)
+        return value
     return value
+
+
+def _item_values(items: Any) -> set[str]:
+    """`items` から選べる値の集合を作る。
+
+    要素は値そのもの（`["a", "b"]`）か、`value` を持つ表（`[{label, value}]`）。
+    フォームは文字列で送るので、TOML で数値を書いた場合も文字列の形で照合する。
+    """
+    if not isinstance(items, list):
+        return set()
+    values: set[str] = set()
+    for item in items:
+        raw = item.get("value") if isinstance(item, dict) else item
+        if raw is not None:
+            values.add(str(raw))
+    return values
 
 
 def _check_constraints(inp: InputSpec, value: Any) -> None:
@@ -215,6 +256,12 @@ def _check_constraints(inp: InputSpec, value: Any) -> None:
             raise ContractError("TOO_SHORT", inp.key)
         if "max_length" in p and len(value) > p["max_length"]:
             raise ContractError("TOO_LONG", inp.key)
+    if inp.type in CHOICE_COMPONENTS and value is not None:
+        allowed = _item_values(p.get("items"))
+        chosen = value if isinstance(value, list) else [value]
+        # 任意項目の空欄（空文字）は「未選択」として通す。必須の空は bind_inputs が先に弾く。
+        if any(v != "" and v not in allowed for v in chosen):
+            raise ContractError("NOT_IN_ITEMS", inp.key)
 
 
 def _collect_file_refs(request_inputs: dict[str, Any], key: str) -> list[FileRef]:
@@ -252,7 +299,9 @@ def bind_inputs(
             envelope.set(f"files.{inp.key}", refs if multiple else refs[0])
             continue
         # scalar 系（源内OSS は inputs.<key> 直下で送る）
-        if inp.key not in request_inputs:
+        # null は「送られていない」と同じに扱う（既定値が入り、必須なら REQUIRED_MISSING）。
+        # 型照合の手前で畳むので、null で型検査をすり抜ける経路は残らない（2026-12-05 の決定）。
+        if request_inputs.get(inp.key) is None:
             if inp.required:
                 raise ContractError("REQUIRED_MISSING", inp.key)
             if "default_value" in inp.params:

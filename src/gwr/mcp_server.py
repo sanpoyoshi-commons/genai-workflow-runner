@@ -22,6 +22,7 @@ from __future__ import annotations
 import base64
 import binascii
 import io
+import time
 import tomllib
 from importlib.metadata import PackageNotFoundError, version
 from typing import Annotated, Any
@@ -49,6 +50,8 @@ SERVER_NAME = "gwr"
 # 受け取るフロー TOML の上限。大きな本文で CEL/JMESPath 評価を膨らませられないようにする。
 MAX_FLOW_TOML_BYTES = 1024 * 1024  # 1 MiB
 # dry_run 全体の上限。式単位の 2.0 秒制限とは別に、foreach の反復で伸びる分を止める。
+# 同じ値を Runner の締切にも渡す＝応答を打ち切った後、ワーカースレッドも次の反復・
+# 次のノード呼び出しの前で止まる（スレッドは外から止められないため、Runner 側で止める）。
 DRY_RUN_TIMEOUT_SECONDS = 60.0
 # artifacts の行列数を数える上限（自前生成物だが、念のため大きすぎるものは数えない）。
 ARTIFACT_SHAPE_MAX_BYTES = 32 * 1024 * 1024
@@ -95,10 +98,14 @@ _FILE_INPUT_UNSUPPORTED = (
     "gwr_validate による検証までは本文だけで完結します。実ファイルでの実走は "
     "`gwr run <flow.toml> --file <key>=<path>` を手元で使ってください。"
 )
-_TIMED_OUT = (
-    f"dry_run が {DRY_RUN_TIMEOUT_SECONDS:.0f} 秒を超えたため打ち切りました。"
-    "foreach の反復数を減らすか、inputs を小さくして再実行してください。"
-)
+
+
+def _timed_out_message() -> str:
+    """打ち切りの文言。秒数は呼んだ時点の DRY_RUN_TIMEOUT_SECONDS に追随する。"""
+    return (
+        f"dry_run が {DRY_RUN_TIMEOUT_SECONDS:g} 秒を超えたため打ち切りました。"
+        "foreach の反復数を減らすか、inputs を小さくして再実行してください。"
+    )
 
 
 # --- 入力の門番 ----------------------------------------------------------
@@ -175,14 +182,22 @@ def _fake_adapters() -> dict[str, Any]:
     }
 
 
-def _run_flow(flow_toml: str, inputs: dict[str, Any]) -> dict[str, Any]:
-    """同期の実走本体（スレッドで動かす）。emit は渡さない＝ログを出さない。"""
+def _run_flow(
+    flow_toml: str, inputs: dict[str, Any], deadline: float | None = None
+) -> dict[str, Any]:
+    """同期の実走本体（スレッドで動かす）。emit は渡さない＝ログを出さない。
+
+    `deadline`（`time.monotonic()` の値）を過ぎると、Runner が次の反復・次のノード
+    呼び出しの前で止まり、打ち切りの ToolError になる。
+    """
     app = WorkflowApp.from_toml(
         flow_toml,
         adapters=_fake_adapters(),
         config_defaults=_DEFAULT_CONFIG,
     )
-    result = app.invoke(inputs)
+    result = app.invoke(inputs, deadline=deadline)
+    if (result.get("error") or {}).get("reason") == "RUN_DEADLINE_EXCEEDED":
+        raise ToolError(_timed_out_message())
     meta = [_artifact_meta(a) for a in result.get("artifacts", [])]
     response: dict[str, Any] = {"outputs": result.get("outputs", ""), "artifacts_meta": meta}
     if result.get("error"):
@@ -272,12 +287,14 @@ def build_server() -> MCPServer:
             raise ToolError(_FILE_INPUT_UNSUPPORTED)
 
         result: dict[str, Any] | None = None
-        with anyio.move_on_after(DRY_RUN_TIMEOUT_SECONDS):
+        timeout = DRY_RUN_TIMEOUT_SECONDS
+        deadline = time.monotonic() + timeout
+        with anyio.move_on_after(timeout):
             result = await anyio.to_thread.run_sync(
-                _run_flow, flow_toml, inputs or {}, abandon_on_cancel=True
+                _run_flow, flow_toml, inputs or {}, deadline, abandon_on_cancel=True
             )
         if result is None:
-            raise ToolError(_TIMED_OUT)
+            raise ToolError(_timed_out_message())
         return result
 
     @server.tool(

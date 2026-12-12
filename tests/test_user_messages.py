@@ -86,6 +86,9 @@ GENERIC_MESSAGE_REASONS = {
     "UNKNOWN_NODE_TYPE",
     "FOREACH_NOT_LIST",
     "FOREACH_LIMIT_EXCEEDED",
+    # 想定外の失敗の受け皿（ノード内／ノード外）。利用者にも作成者にも個別の直し方が無い
+    "NODE_FAILED",
+    "INTERNAL_ERROR",
 }
 
 

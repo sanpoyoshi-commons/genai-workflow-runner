@@ -74,10 +74,11 @@ def test_required_rejects_blank(label):
     assert excinfo.value.key == "must"
 
 
-def test_required_rejects_none():
+def test_required_rejects_none_as_missing():
+    """null は「送られていない」と同じ扱い（2026-12-05 の決定）。"""
     with pytest.raises(ContractError) as excinfo:
         _bind({"must": None})
-    assert excinfo.value.reason == "REQUIRED_EMPTY"
+    assert excinfo.value.reason == "REQUIRED_MISSING"
 
 
 def test_missing_key_is_still_required_missing():

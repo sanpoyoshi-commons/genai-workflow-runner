@@ -3,6 +3,66 @@
 このファイルは利用者から見た変更点をまとめたものです。各リリースの詳細は
 GitHub Releases を参照してください。
 
+## 0.4.0 — 2026-12-12
+
+### Security
+
+- `gwr serve` の `/invoke` は、本文を読む前に `x-api-key` を検証するようにした。キーが
+  無い・違う要求は、本文を解釈せずに `401` を返す
+- `/invoke` の本文の大きさに上限を付けた（既定 32 MiB、`GWR_MAX_BODY_BYTES`）。超えた
+  要求には `413` を返す
+- `/invoke` に締切を付けた（既定 25 秒、`GWR_INVOKE_TIMEOUT`）。締切を過ぎると
+  `RUN_DEADLINE_EXCEEDED` を返し、裏の実行も次のノードの前で止まる。締切は呼び出し側の
+  待ち時間より短くする
+- 同時に走らせる `/invoke` の数に上限を付けた（既定 8、`GWR_MAX_CONCURRENT_INVOKES`）。
+  超えた要求には `503` を返す。締切で打ち切った実行も、実際に終わるまで数に入る
+- 実行全体に締切を持てるようにし、ステップの遷移の回数に上限を付けた
+  （`min(ステップ数×1000+1000, 10000)`）。MCP の `gwr_dry_run` は 60 秒の制限を締切として
+  渡し、時間切れの後に実行が残らない
+- 委譲先が返す `status_url` は、`endpoint` と同じオリジン（scheme・ホスト・ポート）に
+  限るようにした。別のオリジンなら何も送らずに `ENDPOINT_STATUS_URL_FOREIGN` で止める。
+  相対パスはこれまでどおり通る
+- `file.load` は xlsx の列数とセル数を読み込みの前に数え、上限（既定 `max_columns` 1,000・
+  `max_cells` 2,000,000）を超えるシートを `XLSX_TOO_LARGE` で拒むようにした。DOCTYPE や
+  実体宣言を含む xlsx も拒む
+- CEL の関数の許可リストを、式の構文木に基づいて判定するようにした。時間切れになった
+  評価が残っている数に上限（4）を付け、超えたときは新しい評価をすぐに失敗させる
+- 2,048 文字を超える参照式を、コンパイルの前に拒むようにした（静的検査では
+  `BAD_REFERENCE`、実行時は式のエラー）
+
+### Changed
+
+- `gwr serve` は、`GWR_API_KEY` が未設定か空のとき、ループバック以外のアドレスでの待受を
+  拒んで起動しない。ループバックではこれまでどおりキーなしで動く。`create_app` も空の
+  `api_key` を受け付けない
+- `deploy/gwr-onpre.compose.yml` は、`GWR_API_KEY` が未設定なら起動の前にエラーで止まる
+  （これまでは空の値を渡し、認証なしで動いていた）
+- 入力の値を、契約で宣言した `type` と照合するようにした。`number` は真偽値・NaN・無限大を
+  `NOT_NUMERIC` で拒む。`text` / `textarea` / `select` / `radio` / `hidden` は文字列だけ、
+  `checkbox` は文字列の配列かカンマ区切りの文字列だけを受け付け、ほかは `INVALID_TYPE`。
+  `select` / `radio` / `checkbox` の値が `items` に無ければ `NOT_IN_ITEMS`。`null` は
+  「送られていない」と同じに扱う（既定値が入り、必須なら `REQUIRED_MISSING`）
+- ノードの想定外の例外も `on_error`（`skip` / `default`）に従うようにした。`fail` のときは
+  `NODE_FAILED`（詳細は例外の型名だけ）で止まる。`/invoke` は最後の受け皿として
+  `INTERNAL_ERROR` を返す。xlsx の書き出しの失敗は `FILE_WRITE_ERROR`、深い入れ子の TOML は
+  `TOML_PARSE_ERROR` になる
+- `/healthz` を、`/invoke` の実行と別に応答するようにした。`/invoke` が混んでいても
+  死活監視が詰まらない
+
+### Added
+
+- `Idempotency-Key` 付きの `/invoke`: 実行を締切（既定 3600 秒、`GWR_ASYNC_INVOKE_TIMEOUT`）
+  まで走らせ続け、同期の締切までに終われば `200` で結果を、終わらなければ `202` と
+  `status_url` を返す。同じキーの送り直しには同じ実行を返す。同じキーで入力が違えば `409`、
+  キーの形が不正なら `400`。キー無しの `/invoke` はこれまでどおり同期で動く
+- `GET /invoke/status/{token}`（`x-api-key` を検証する）: 実行が `IN_PROGRESS` か
+  `COMPLETED` かを返す。終わった結果は既定 3600 秒（`GWR_ASYNC_RESULT_TTL`）・最大 256 件まで
+  残す
+
+更新するときは、`gwr serve` をループバック以外で待ち受けさせている環境で `GWR_API_KEY` を
+設定してください（未設定だと起動しません）。また、これまで型の合わない値（数値の欄への
+真偽値、選択肢に無い値など）を送っていた呼び出し側は、入力の検査で断られるようになります。
+
 ## 0.3.2 — 2026-11-28
 
 ### Security

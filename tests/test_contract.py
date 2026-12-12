@@ -10,7 +10,7 @@ from gwr.contract import (
     parse_outputs,
     to_genai_ui_spec,
 )
-from gwr.envelope import Envelope
+from gwr.envelope import Envelope, EnvelopePathError
 
 
 def test_to_genai_ui_spec_all_eight_components():
@@ -154,3 +154,152 @@ def test_parse_outputs_missing_from_rejected():
     with pytest.raises(ContractError) as ei:
         parse_outputs({"outputs": [{"key": "x", "type": "text"}]})
     assert ei.value.reason == "OUTPUT_MISSING_FROM"
+
+
+# --- 宣言された type と送られた値の型の照合（2026-12-05 の決定） -----------------
+_TYPED_FLOW = {
+    "inputs": [
+        {"key": "t", "type": "textarea", "max_length": 10},
+        {"key": "n", "type": "number", "min": 1, "max": 5},
+        {"key": "s", "type": "select", "items": ["a", "b"]},
+        {"key": "r", "type": "radio", "items": ["y", "z"]},
+        {"key": "c", "type": "checkbox", "items": ["x", "y", "z"]},
+        {"key": "h", "type": "hidden"},
+    ]
+}
+
+
+def _bind_typed(request):
+    return bind_inputs(parse_inputs(_TYPED_FLOW), request, Envelope())
+
+
+@pytest.mark.parametrize("value", [["a" * 100], {"k": "a" * 100}, 12345678901, True])
+def test_text_rejects_non_string_so_max_length_cannot_be_bypassed(value):
+    with pytest.raises(ContractError) as ei:
+        _bind_typed({"t": value})
+    assert ei.value.reason == "INVALID_TYPE"
+    assert ei.value.key == "t"
+
+
+@pytest.mark.parametrize("value", ["NaN", "nan", "inf", "-Infinity", float("nan"), True, False])
+def test_number_rejects_nan_inf_and_bool(value):
+    with pytest.raises(ContractError) as ei:
+        _bind_typed({"n": value})
+    assert ei.value.reason == "NOT_NUMERIC"
+
+
+@pytest.mark.parametrize("value", [[1], {"v": 1}, "abc"])
+def test_number_rejects_containers(value):
+    with pytest.raises(ContractError) as ei:
+        _bind_typed({"n": value})
+    assert ei.value.reason == "NOT_NUMERIC"
+
+
+@pytest.mark.parametrize(("key", "value"), [("s", "evil"), ("r", "a"), ("s", "A")])
+def test_select_and_radio_reject_values_outside_items(key, value):
+    with pytest.raises(ContractError) as ei:
+        _bind_typed({key: value})
+    assert ei.value.reason == "NOT_IN_ITEMS"
+    assert ei.value.key == key
+
+
+@pytest.mark.parametrize(("key", "value"), [("s", ["a"]), ("r", {"v": "y"}), ("h", ["x"])])
+def test_select_radio_hidden_reject_non_string(key, value):
+    with pytest.raises(ContractError) as ei:
+        _bind_typed({key: value})
+    assert ei.value.reason == "INVALID_TYPE"
+
+
+@pytest.mark.parametrize("value", ["x,evil", ["x", "evil"]])
+def test_checkbox_rejects_values_outside_items(value):
+    with pytest.raises(ContractError) as ei:
+        _bind_typed({"c": value})
+    assert ei.value.reason == "NOT_IN_ITEMS"
+
+
+@pytest.mark.parametrize("value", [["x", 1], ["x", ["y"]], {"x": True}, 3])
+def test_checkbox_rejects_non_string_elements(value):
+    with pytest.raises(ContractError) as ei:
+        _bind_typed({"c": value})
+    assert ei.value.reason == "INVALID_TYPE"
+
+
+def test_valid_values_still_bind_as_before():
+    env = _bind_typed(
+        {"t": "短い文", "n": "3", "s": "b", "r": "y", "c": ["x", "z"], "h": "ctx"}
+    )
+    assert env.get("vars.t") == "短い文"
+    assert env.get("vars.n") == 3
+    assert env.get("vars.s") == "b"
+    assert env.get("vars.r") == "y"
+    assert env.get("vars.c") == ["x", "z"]
+    assert env.get("vars.h") == "ctx"
+    env = _bind_typed({"n": 2.5, "c": "y,z"})
+    assert env.get("vars.n") == 2.5
+    assert env.get("vars.c") == ["y", "z"]
+
+
+def test_optional_choice_inputs_accept_empty():
+    """任意項目の空欄（空文字・空の選択）は従来どおり通す。"""
+    env = _bind_typed({"s": "", "r": "", "c": "", "t": ""})
+    assert env.get("vars.s") == ""
+    assert env.get("vars.r") == ""
+    assert env.get("vars.c") == []
+    assert env.get("vars.t") == ""
+    env = _bind_typed({"c": []})
+    assert env.get("vars.c") == []
+
+
+def test_choice_items_given_as_label_value_tables():
+    flow = {
+        "inputs": [
+            {
+                "key": "s",
+                "type": "select",
+                "items": [{"label": "甲", "value": "a"}, {"label": "乙", "value": "b"}],
+            }
+        ]
+    }
+    env = bind_inputs(parse_inputs(flow), {"s": "b"}, Envelope())
+    assert env.get("vars.s") == "b"
+    with pytest.raises(ContractError) as ei:
+        bind_inputs(parse_inputs(flow), {"s": "甲"}, Envelope())
+    assert ei.value.reason == "NOT_IN_ITEMS"
+
+
+def test_choice_items_given_as_numbers_match_string_form():
+    """TOML で items を数値で書いても、フォームから来る文字列と照合できる。"""
+    flow = {"inputs": [{"key": "s", "type": "select", "items": [1, 2]}]}
+    env = bind_inputs(parse_inputs(flow), {"s": "2"}, Envelope())
+    assert env.get("vars.s") == "2"
+    with pytest.raises(ContractError) as ei:
+        bind_inputs(parse_inputs(flow), {"s": "3"}, Envelope())
+    assert ei.value.reason == "NOT_IN_ITEMS"
+
+
+def test_optional_null_is_treated_as_absent():
+    """任意項目の null は送られていないのと同じ。束縛せず、型照合にも掛けない。"""
+    env = _bind_typed({"t": None, "n": None, "s": None, "c": None, "h": None})
+    for key in ("t", "n", "s", "c", "h"):
+        with pytest.raises(EnvelopePathError):
+            env.get(f"vars.{key}")
+
+
+def test_optional_null_falls_back_to_default_value():
+    """null は既定値で埋まる。既定値は items・範囲の外になりえないよう作成者が決めた値。"""
+    flow = {
+        "inputs": [
+            {"key": "s", "type": "select", "items": ["a", "b"], "default_value": "b"},
+            {"key": "n", "type": "number", "default_value": 3},
+        ]
+    }
+    env = bind_inputs(parse_inputs(flow), {"s": None, "n": None}, Envelope())
+    assert env.get("vars.s") == "b"
+    assert env.get("vars.n") == 3
+
+
+def test_required_null_is_required_missing():
+    flow = {"inputs": [{"key": "t", "type": "text", "required": True}]}
+    with pytest.raises(ContractError) as ei:
+        bind_inputs(parse_inputs(flow), {"t": None}, Envelope())
+    assert ei.value.reason == "REQUIRED_MISSING"

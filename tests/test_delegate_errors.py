@@ -6,7 +6,7 @@
 
 固定する不変条件は 3 つ。
 
-1. 委譲先由来の 13 コードが、公開の 4 コードへ**決まった対応表どおり**に畳まれる。
+1. 委譲先由来の 14 コードが、公開の 4 コードへ**決まった対応表どおり**に畳まれる。
 2. 畳んだ結果が `app.invoke` の `error.reason` に載り、利用者向けの日本語が返る。
 3. **応答に url・host・応答本文・委譲先のエラー文が現れない**（値は運用者が見る面にだけ残す）。
 """
@@ -38,6 +38,8 @@ TRANSPORT_CODES = {
     "LLM_HTTP_ERROR": "DELEGATE_FAILED",
 }
 ENVELOPE_CODES = {
+    # 委譲先が返した status_url が endpoint と別オリジン（2026-12-05 追加）。
+    "ENDPOINT_STATUS_URL_FOREIGN": "DELEGATE_ENDPOINT_INVALID",
     "POLL_TIMEOUT": "DELEGATE_TIMEOUT",
     "ASYNC_NO_STATUS_URL": "DELEGATE_FAILED",
     "HTTP_ERROR": "DELEGATE_FAILED",

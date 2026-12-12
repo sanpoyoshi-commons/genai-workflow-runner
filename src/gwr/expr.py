@@ -17,12 +17,19 @@ from typing import Any
 import celpy
 import jmespath
 from celpy import celtypes, json_to_cel
+from lark import Token, Tree
 
 MAX_EXPR_LEN = 500
+# 参照式（`$.` 前置の JMESPath）の長さ上限（`$.` を含む文字数）。2026-12-05 の決定。
+# コンパイル結果は gwr の LRU と jmespath 自身のクラス共有キャッシュの両方に残り、
+# 1 件の大きさは式の長さにほぼ比例する（2048 文字で数百 KB）。件数上限だけでは
+# 信頼しないフローの長大な参照でメモリが膨らむため、コンパイルより前に長さで落とす。
+MAX_REFERENCE_LEN = 2048
 MAX_DEPTH = 32  # 括弧ネストの上限（再帰的構造の暴走防止）
 EVAL_TIMEOUT_SEC = 2.0
 
-# when 内で呼べる関数の許可リスト（これ以外の name( は静的に拒否）。
+# when 内で呼べる関数の許可リスト（これ以外の関数・メソッド呼び出しとマクロ
+# map/filter/all/exists/exists_one は、構文木を見て静的に拒否）。
 # `matches`（正規表現）は celpy が Python re で評価し ReDoS の余地があるため許可しない
 # （評価は 2s ソフトタイムアウトのみ＝スレッド強制終了不可）。文字列判定は
 # startsWith/endsWith/contains で代替。必要なら RE2 等の安全評価を入れてから再追加する。
@@ -41,7 +48,12 @@ ALLOWED_FUNCTIONS = frozenset(
     }
 )
 
-_IDENT_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
+# タイムアウトした評価スレッドは Python では強制終了できず、終わるまで CPU を使い続ける。
+# 同時に残っている数がこの上限に達したら、新しい評価はスレッドを起こさず即座に拒否する
+# （重い式を繰り返し評価させて CPU を食い潰されるのを防ぐ）。
+MAX_ABANDONED_EVALS = 4
+_abandoned: set[threading.Thread] = set()
+_abandoned_lock = threading.Lock()
 
 
 class ExprError(Exception):
@@ -73,8 +85,15 @@ def _compiled_jmespath(jpath: str) -> Any:
     return jmespath.compile(jpath)
 
 
+def _check_reference_length(path: str) -> None:
+    """参照式の長さ上限。キャッシュに触れる前に判定する（式そのものはメッセージに出さない）。"""
+    if len(path) > MAX_REFERENCE_LEN:
+        raise ExprError(f"参照式が長すぎる（{len(path)} 文字 > {MAX_REFERENCE_LEN}）")
+
+
 def resolve(path: str, env: Any) -> Any:
     """env（Envelope or dict）から path を JMESPath で解決して返す。"""
+    _check_reference_length(path)
     data = _env_data(env)
     try:
         compiled = _compiled_jmespath(_to_jmespath(path))
@@ -85,6 +104,7 @@ def resolve(path: str, env: Any) -> Any:
 
 def compile_reference(path: str) -> None:
     """参照式が JMESPath としてコンパイル可能かだけ検査（静的検証用）。"""
+    _check_reference_length(path)
     try:
         _compiled_jmespath(_to_jmespath(path))
     except Exception as e:
@@ -99,21 +119,28 @@ def _cel_len(item: Any) -> celtypes.IntType:
 _CUSTOM_FUNCS = {"len": _cel_len}
 
 
-def _scan_functions(src: str) -> set[str]:
-    """`name(` パターンを抽出して呼ばれる関数名の集合を返す（簡易・値フリー）。"""
+# 関数・メソッド呼び出しを表す構文木の規則と、その中で呼び出し名（IDENT）が来る子の位置。
+#   ident_arg      : name(...)
+#   dot_ident_arg  : .name(...)
+#   member_dot_arg : x.name(...)   ← map/filter/all/exists/exists_one のマクロもこの形
+_CALL_RULES = {"ident_arg": 0, "dot_ident_arg": 0, "member_dot_arg": 1}
+
+
+def _called_names(tree: Tree) -> set[str]:
+    """CEL の構文木から、呼び出される関数・メソッド・マクロの名前を集める。
+
+    字句ではなく構文で判定するため、名前と "(" の間の空白・改行・コメントに左右されない。
+    呼び出し規則なのに名前の位置が IDENT でなければ、判定不能として拒否する（fail-closed）。
+    """
     names: set[str] = set()
-    i = 0
-    n = len(src)
-    while i < n:
-        if src[i] == "(":
-            j = i - 1
-            while j >= 0 and src[j] in _IDENT_CHARS:
-                j -= 1
-            name = src[j + 1 : i]
-            # メンバ呼び出し（".foo(")も name 部分のみ拾う。数値直前は除外。
-            if name and not name[0].isdigit():
-                names.add(name)
-        i += 1
+    for node in tree.iter_subtrees():
+        idx = _CALL_RULES.get(str(node.data))
+        if idx is None:
+            continue
+        child = node.children[idx] if len(node.children) > idx else None
+        if not isinstance(child, Token) or child.type != "IDENT":
+            raise ExprError(f"関数呼び出しの形を判定できない: {node.data}")
+        names.add(str(child))
     return names
 
 
@@ -139,10 +166,13 @@ def _static_checks(src: str) -> str:
     pre = _preprocess(src)
     if _max_paren_depth(pre) > MAX_DEPTH:
         raise ExprError(f"ネストが深すぎる（>{MAX_DEPTH}）")
-    bad = _scan_functions(pre) - ALLOWED_FUNCTIONS
+    return pre
+
+
+def _check_calls(tree: Tree) -> None:
+    bad = _called_names(tree) - ALLOWED_FUNCTIONS
     if bad:
         raise ExprError(f"禁止された関数呼び出し: {sorted(bad)}")
-    return pre
 
 
 @lru_cache(maxsize=512)
@@ -158,6 +188,7 @@ def compile_condition(when: str) -> celpy.Runner:
         ast = env.compile(pre)
     except Exception as e:  # celpy.CELParseError 等
         raise ExprError(f"CEL コンパイル失敗: {when!r}: {e}") from e
+    _check_calls(ast)
     return env.program(ast, functions=_CUSTOM_FUNCS)  # type: ignore[arg-type]
 
 
@@ -177,6 +208,14 @@ def evaluate(when: str, env: Any) -> bool:
     data = _env_data(env)
     ctx = json_to_cel(_referenced_slots_subset(when, data))
 
+    with _abandoned_lock:
+        _abandoned.difference_update([t for t in _abandoned if not t.is_alive()])
+        if len(_abandoned) >= MAX_ABANDONED_EVALS:
+            raise ExprError(
+                f"タイムアウトした評価スレッドが上限（{MAX_ABANDONED_EVALS}）に達しているため"
+                f"評価しない: {when!r}"
+            )
+
     result_box: dict[str, Any] = {}
 
     def _run() -> None:
@@ -189,6 +228,8 @@ def evaluate(when: str, env: Any) -> bool:
     t.start()
     t.join(EVAL_TIMEOUT_SEC)
     if t.is_alive():
+        with _abandoned_lock:
+            _abandoned.add(t)
         raise ExprError(f"式評価タイムアウト（>{EVAL_TIMEOUT_SEC}s）: {when!r}")
     if "error" in result_box:
         raise ExprError(f"式評価エラー: {when!r}: {result_box['error']}")

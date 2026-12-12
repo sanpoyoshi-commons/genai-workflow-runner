@@ -35,6 +35,8 @@ out = "tables.raw"
 format = "xlsx"                  # 任意。省略時は拡張子/MIME から推定（csv/xlsx）
 max_rows = 100000                # 任意。行数上限（既定 100,000）
 max_uncompressed_bytes = 209715200  # 任意。xlsx 解凍後サイズ上限（既定 200 MiB）
+max_columns = 1000               # 任意。xlsx を表にしたときの列数上限（既定 1,000）
+max_cells = 2000000              # 任意。xlsx を表にしたときのセル数上限（既定 2,000,000）
 ```
 
 | キー | 種別 | 説明 |
@@ -44,9 +46,16 @@ max_uncompressed_bytes = 209715200  # 任意。xlsx 解凍後サイズ上限（�
 | `format` | 任意 | `"csv"` / `"xlsx"`。省略時は名前・MIME から推定（不明は csv）。 |
 | `max_rows` | 任意 | 超過で `ROW_LIMIT_EXCEEDED`。 |
 | `max_uncompressed_bytes` | 任意 | xlsx の zip-bomb 保護。中央ディレクトリの宣言サイズで事前判定。 |
+| `max_columns` | 任意 | xlsx の列数上限。値を持つセルの最も右の列で判定する。超過で `XLSX_TOO_LARGE`。 |
+| `max_cells` | 任意 | xlsx のセル数上限。表は長方形に埋まるので「値を持つ最も下の行 × 最も右の列」で判定する（行は読む分まで）。超過で `XLSX_TOO_LARGE`。 |
+
+xlsx の列数・セル数は、パースする前にワークシートの XML を流し読みして判定します。
+値が 1 つでも遠い列（例：16384 列目の `XFD`）にあると、そこまでの全列を持つ表になるため、
+数 KB のファイルでも読み込みが巨大になるのを防ぎます。書式だけで値のないセルは数えません。
+ブック内のどのワークシートが上限を超えても拒否します（先頭以外のシートを含む）。
 
 エラー：base64 不正 `FILE_DECODE_ERROR` / 解析失敗 `FILE_PARSE_ERROR` /
-xlsx 過大 `XLSX_TOO_LARGE` / 入力が FileRef でない `FILE_MISSING`。
+xlsx 過大（解凍後サイズ・列数・セル数）`XLSX_TOO_LARGE` / 入力が FileRef でない `FILE_MISSING`。
 
 ---
 
@@ -133,7 +142,7 @@ out = "files.flow"
 MIME は csv → `text/csv`、xlsx → スプレッドシート、text → `text/plain`。
 
 エラー：入力が `TableRef` でない `TABLE_MISSING` / 入力が文字列でない `TEXT_MISSING` /
-非対応形式 `UNSUPPORTED_FORMAT`。`validate` は `format = "text"` と表計算の拡張子の
+非対応形式 `UNSUPPORTED_FORMAT` / xlsx を書き出せない `FILE_WRITE_ERROR`（セルに制御文字がある等）。`validate` は `format = "text"` と表計算の拡張子の
 組み合わせを `TEXT_FORMAT_SPREADSHEET_NAME` で落とします。
 
 ---
@@ -169,6 +178,7 @@ else = "__end__"
 [CLI リファレンスの `--json`](cli.md#--json機械可読出力) と
 [理由コード一覧](cli.md#理由コード一覧) が正です（同じものを返します）。
 TOML として壊れている場合も例外ではなく `TOML_PARSE_ERROR` としてレポートに入ります。
+TOML として読めてもフローの形が崩れている場合（`steps = "x"` など）は `SCHEMA_INVALID` になります。
 
 エラー：入力が文字列でない `FLOW_TOML_MISSING` / 上限超過 `FLOW_TOML_TOO_LARGE`。
 
@@ -478,7 +488,7 @@ gwr にはフロー全体の上限がないため、件数の上限は `foreach`
 
 | `reason` | 畳んでいるもの | 誰が直すか |
 |---|---|---|
-| `DELEGATE_ENDPOINT_INVALID` | 接続先が公開 HTTPS として不正（スキーム・ホスト無し・内部宛） | 運用者（`GWR_*_ENDPOINT`） |
+| `DELEGATE_ENDPOINT_INVALID` | 接続先が公開 HTTPS として不正（スキーム・ホスト無し・内部宛）、非同期応答の `status_url` が接続先と別オリジン | 運用者（`GWR_*_ENDPOINT`） |
 | `DELEGATE_AUTH_FAILED` | トークン取得の失敗、委譲先の 401 / 403 | 運用者（API キー・Keycloak の資格情報） |
 | `DELEGATE_TIMEOUT` | タイムアウト、ポーリング打ち切り、429、504 | 利用者（時間をおいて再実行） |
 | `DELEGATE_FAILED` | 接続失敗、委譲先が返したエラー、想定外の応答 | 利用者は再実行、運用者はログ |

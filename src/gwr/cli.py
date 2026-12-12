@@ -276,15 +276,45 @@ def _cmd_run(args: argparse.Namespace) -> int:
     return 0
 
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+
+
 def _cmd_serve(args: argparse.Namespace) -> int:
     """/invoke を HTTP 公開する（源内OSS の Web に ExApp 登録して WebUI から確認する用）。
 
-    認証キーは環境変数 GWR_API_KEY（設定時のみ x-api-key を検証）。
+    認証キーは環境変数 GWR_API_KEY（x-api-key を検証）。未設定・空のまま待受けられるのは
+    ループバック（127.0.0.1 / ::1 / localhost）だけで、それ以外の host では起動を拒否する。
+    本文の上限は GWR_MAX_BODY_BYTES（既定 32 MiB）。
+    /invoke の締切は GWR_INVOKE_TIMEOUT（秒、既定 25）。呼び出し側の待ち時間より短くする。
+    同時実行の上限は GWR_MAX_CONCURRENT_INVOKES（既定 8。超えると 503）。
+    Idempotency-Key 付きの /invoke の締切は GWR_ASYNC_INVOKE_TIMEOUT（秒、既定 3600）、
+    結果を status_url で読める時間は GWR_ASYNC_RESULT_TTL（秒、既定 3600）。
     LLM は GWR_LLM_ENDPOINT があれば実 LLM、無ければ Fake。
     """
     import uvicorn  # 遅延 import（gwr[serve] extra）
 
-    from gwr.serve import create_app
+    from gwr.serve import (
+        DEFAULT_ASYNC_INVOKE_TIMEOUT_SECONDS,
+        DEFAULT_ASYNC_RESULT_TTL_SECONDS,
+        DEFAULT_INVOKE_TIMEOUT_SECONDS,
+        DEFAULT_MAX_BODY_BYTES,
+        DEFAULT_MAX_CONCURRENT_INVOKES,
+        create_app,
+    )
+
+    api_key = os.environ.get("GWR_API_KEY") or None
+    if api_key is None:
+        if args.host not in _LOOPBACK_HOSTS:
+            print(
+                "gwr serve: GWR_API_KEY が未設定（または空）のため、"
+                f"{args.host} での待受を拒否します。"
+                "キーを設定するか、--host 127.0.0.1 でローカル確認してください。",
+                file=sys.stderr,
+            )
+            return 2
+        print("gwr serve: GWR_API_KEY 未設定のため認証なしで待受けます（ループバック限定）。",
+              file=sys.stderr)
+    max_body = os.environ.get("GWR_MAX_BODY_BYTES")
 
     adapters, defaults = _llm_setup(args)
     app = WorkflowApp.from_toml(
@@ -292,7 +322,23 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         adapters=adapters,
         config_defaults=defaults,
     )
-    api = create_app(app, api_key=os.environ.get("GWR_API_KEY"))
+    api = create_app(
+        app,
+        api_key=api_key,
+        max_body_bytes=int(max_body) if max_body else DEFAULT_MAX_BODY_BYTES,
+        invoke_timeout=float(
+            os.environ.get("GWR_INVOKE_TIMEOUT") or DEFAULT_INVOKE_TIMEOUT_SECONDS
+        ),
+        max_concurrent_invokes=int(
+            os.environ.get("GWR_MAX_CONCURRENT_INVOKES") or DEFAULT_MAX_CONCURRENT_INVOKES
+        ),
+        async_invoke_timeout=float(
+            os.environ.get("GWR_ASYNC_INVOKE_TIMEOUT") or DEFAULT_ASYNC_INVOKE_TIMEOUT_SECONDS
+        ),
+        async_result_ttl=float(
+            os.environ.get("GWR_ASYNC_RESULT_TTL") or DEFAULT_ASYNC_RESULT_TTL_SECONDS
+        ),
+    )
     uvicorn.run(api, host=args.host, port=args.port)
     return 0
 

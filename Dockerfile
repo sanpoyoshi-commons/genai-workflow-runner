@@ -23,7 +23,8 @@ EXPOSE 8000
 
 # 検証するフロー（既定は同梱の PoC）。上書きは GWR_FLOW で。
 ENV GWR_FLOW=/app/examples/poc.toml
-# 認証キー（源内OSS の ExApp 登録時の apiKey と一致させる）。未設定なら認証なし。
+# 認証キー（源内OSS の ExApp 登録時の apiKey と一致させる）。必須：未設定・空なら
+# 0.0.0.0 での待受を拒否して起動しない。
 # ENV GWR_API_KEY=...
 
 # /healthz（認証不要）への到達性で死活監視。curl 非依存（slim に curl 無し）＝stdlib のみで判定。

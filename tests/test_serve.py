@@ -99,3 +99,102 @@ out = "vars.x"
     app = WorkflowApp.from_toml(bad, adapters={})
     with pytest.raises(RuntimeError):
         create_app(app)
+
+
+# --- 認証の入口と本文上限（2026-12-05 の決定） ---------------------------------
+
+
+def _wf():
+    return WorkflowApp.from_toml(
+        POC_TOML,
+        adapters={"llm": FakeLLMAdapter(output="x")},
+        config_defaults=CONFIG_DEFAULTS,
+    )
+
+
+def test_empty_api_key_is_rejected_at_startup():
+    with pytest.raises(ValueError):
+        create_app(_wf(), api_key="")
+
+
+def test_empty_header_does_not_match_configured_key():
+    client = TestClient(create_app(_wf(), api_key="secret-key"))
+    resp = client.post("/invoke", json={"inputs": {}}, headers={"x-api-key": ""})
+    assert resp.status_code == 401
+
+
+def test_auth_is_checked_before_body_is_parsed():
+    # 本文が JSON として壊れていても、キーが無ければ 422 ではなく 401（本文を読む前に拒否）。
+    client = TestClient(create_app(_wf(), api_key="secret-key"))
+    resp = client.post(
+        "/invoke", content=b"{not json", headers={"content-type": "application/json"}
+    )
+    assert resp.status_code == 401
+
+
+def test_body_over_limit_is_rejected_by_content_length():
+    client = TestClient(create_app(_wf(), api_key="k", max_body_bytes=100))
+    resp = client.post(
+        "/invoke", json={"inputs": {"t": "x" * 200}}, headers={"x-api-key": "k"}
+    )
+    assert resp.status_code == 413
+
+
+def test_body_over_limit_is_rejected_when_streamed_without_length():
+    client = TestClient(create_app(_wf(), api_key="k", max_body_bytes=100))
+
+    def chunks():
+        yield b'{"inputs": {"t": "'
+        for _ in range(10):
+            yield b"x" * 50
+        yield b'"}}'
+
+    resp = client.post(
+        "/invoke",
+        content=chunks(),
+        headers={"x-api-key": "k", "content-type": "application/json"},
+    )
+    assert resp.status_code == 413
+
+
+def test_body_within_limit_still_works():
+    client = TestClient(create_app(_wf(), api_key="k", max_body_bytes=1024))
+    resp = client.post("/invoke", json={"inputs": {}}, headers={"x-api-key": "k"})
+    assert resp.status_code == 200
+    assert resp.json()["error"]["reason"] == "REQUIRED_MISSING"
+
+
+def test_healthz_and_ui_spec_stay_open_without_key():
+    client = TestClient(create_app(_wf(), api_key="k"))
+    assert client.get("/healthz").status_code == 200
+    assert client.get("/ui-spec").status_code == 200
+
+
+def test_invoke_rejects_non_string_for_text_input():
+    toml = """
+version = "1"
+
+[[inputs]]
+key = "q"
+type = "textarea"
+max_length = 10
+
+[[steps]]
+id = "echo"
+type = "llm"
+config_type = "answer_generation"
+in = { question = "$.vars.q" }
+out = "vars.answer"
+
+[[outputs]]
+key = "answer"
+from = "$.vars.answer"
+"""
+    app = WorkflowApp.from_toml(
+        toml, adapters={"llm": FakeLLMAdapter(output="x")}, config_defaults=CONFIG_DEFAULTS
+    )
+    resp = TestClient(create_app(app)).post(
+        "/invoke", json={"inputs": {"q": ["a" * 1000]}}
+    )
+    assert resp.status_code == 200
+    assert resp.json()["error"]["reason"] == "INVALID_TYPE"

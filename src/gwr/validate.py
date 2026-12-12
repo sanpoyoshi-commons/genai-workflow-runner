@@ -13,7 +13,7 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
-from gwr.contract import parse_inputs, parse_outputs
+from gwr.contract import ContractError, parse_inputs, parse_outputs
 from gwr.datatypes import TypeLevel
 from gwr.registry import build_default_registry
 from gwr.runner import Issue, Runner, ValidationReport
@@ -64,12 +64,27 @@ def validate_text_safe(text: str, registry: dict[str, Any] | None = None) -> Val
     `FILE_UNREADABLE` はファイルに触らないため構造的に発生しない。
     理由コードは report.add の引数にリテラルで書く（docs/cli.md との突合テストが
     AST で全数を拾えるように。tests/test_reason_codes.py）。
+
+    TOML として読めても、表であるべき所が文字列・配列であるなど**形が崩れている**と
+    検証の途中で例外になる。それも `SCHEMA_INVALID` のレポートにする（壊れた入力でも
+    例外ではなく ok=false を返す）。detail は例外の型名だけ（`ContractError` は値を
+    含まない理由コード）にし、メッセージは載せない。入れ子が深すぎて TOML パーサが
+    再帰の上限に達した場合は `TOML_PARSE_ERROR`（detail は `RecursionError`）とする。
     """
     report = ValidationReport()
     try:
         return validate_text(text, registry)
     except tomllib.TOMLDecodeError as e:
         report.add("static", "", "TOML_PARSE_ERROR", str(e))
+        return report
+    except RecursionError:
+        report.add("static", "", "TOML_PARSE_ERROR", "RecursionError")
+        return report
+    except ContractError as e:
+        report.add("static", "", "SCHEMA_INVALID", e.reason)
+        return report
+    except (AttributeError, TypeError, ValueError, LookupError) as e:
+        report.add("static", "", "SCHEMA_INVALID", type(e).__name__)
         return report
 
 

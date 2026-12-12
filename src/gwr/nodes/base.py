@@ -97,6 +97,10 @@ class NodeContext:
     adapters: dict[str, Any] = field(default_factory=dict)
     emit: Callable[[dict[str, Any]], None] | None = None
     usage_sink: Callable[[dict[str, int]], None] | None = None
+    # 実行の締切（`time.monotonic()` の値）。None は締切なし（既定）。
+    # Runner がトップレベルの各反復・foreach の各要素・ノード呼び出しの前に確かめ、
+    # 過ぎていれば RUN_DEADLINE_EXCEEDED で止める。呼び出し中のノードは中断しない。
+    deadline: float | None = None
 
     def log(self, event: dict[str, Any]) -> None:
         if self.emit is not None:
