@@ -29,8 +29,21 @@ from gwr.invoke_jobs import InvokeJobs, inputs_digest, valid_idempotency_key
 # /invoke の本文の上限（バイト）。ファイルは base64 で本文に入るため、元の大きさの約 4/3 になる。
 DEFAULT_MAX_BODY_BYTES = 32 * 1024 * 1024
 
-_INVOKE_PATH = "/invoke"
 _STATUS_PREFIX = "/invoke/status/"
+
+# API キーと本文の大きさの検査を通さない経路。完全に一致する要求だけを通し、ほかはすべて検査する。
+# 検査する側を並べると、ルータが同じ経路とみなす別の書き方（末尾の改行など）が検査を抜ける。
+_OPEN_PATHS = frozenset(
+    {
+        "/healthz",
+        "/ui-spec",
+        # FastAPI が出す文書
+        "/docs",
+        "/docs/oauth2-redirect",
+        "/redoc",
+        "/openapi.json",
+    }
+)
 
 # /invoke の締切（秒）。呼び出し側の待ち時間の既定（30 秒）より、応答を書き出す余裕の分だけ短い。
 DEFAULT_INVOKE_TIMEOUT_SECONDS = 25.0
@@ -64,7 +77,8 @@ def create_app(
 
     api_key を渡すと、源内OSS の Web の ExApp 呼び出しと同じ `x-api-key` ヘッダを検証する
     （一致しなければ 401）。None なら認証なし（ローカル確認用）。空文字は空ヘッダと一致して
-    しまうため、設定ミスとして ValueError で拒否する。
+    しまうため、設定ミスとして ValueError で拒否する。検証しないのは /healthz・/ui-spec と
+    FastAPI の文書の経路だけで、無い経路への要求もキーが無ければ 404 ではなく 401 になる。
 
     キーの検証と本文の大きさの検査は、本文を読む前に ASGI の層で行う。キーの無い要求に
     本文の受信・JSON 解析をさせないため。上限を超えた本文は 413 で打ち切る。
@@ -287,7 +301,7 @@ class _InvokeRun:
 
 
 class _InvokeGuard:
-    """/invoke と status_url の要求を、本文を読む前に検査する ASGI ミドルウェア。
+    """_OPEN_PATHS のほかのすべての要求を、本文を読む前に検査する ASGI ミドルウェア。
 
     1. api_key が設定されていれば x-api-key を定数時間で比較し、不一致は 401。
     2. Content-Length が上限を超えれば 413。
@@ -300,8 +314,8 @@ class _InvokeGuard:
         self.max_body_bytes = max_body_bytes
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-        path = scope.get("path", "") if scope["type"] == "http" else ""
-        if path != _INVOKE_PATH and not path.startswith(_STATUS_PREFIX):
+        # 経路は整えずに比べる。整え方がルータと食い違うと、検査を抜ける経路ができるため。
+        if scope["type"] != "http" or scope.get("path") in _OPEN_PATHS:
             await self.app(scope, receive, send)
             return
 

@@ -257,7 +257,9 @@ uv run gwr serve examples/poc.toml --host 0.0.0.0 --port 8000
 | `GET /healthz` | `{status: "ok"}`。 |
 
 - 環境変数 `GWR_API_KEY` を設定すると、源内OSS の Web の ExApp 呼び出しと同じ `x-api-key`
-  ヘッダを検証します（不一致は 401）。キーの検証は本文を読む前に行います。
+  ヘッダを検証します（不一致は 401）。検証しないのは `/healthz`・`/ui-spec` と FastAPI の文書の経路
+  （`/docs`・`/redoc`・`/openapi.json`）だけで、無い経路への要求もキーが無ければ 401 です。
+  キーの検証は本文を読む前に行います。
 - `GWR_API_KEY` が未設定または空のときは、ループバック（`127.0.0.1` / `::1` / `localhost`）
   でだけ認証なしで待受けます（ローカル確認用）。それ以外の `--host` では起動を拒否します。
 - `/invoke` の本文の上限は `GWR_MAX_BODY_BYTES`（既定 32 MiB）。超えると 413 を返します。

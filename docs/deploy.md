@@ -27,8 +27,9 @@ export GWR_API_KEY=secret123   # 下の curl と ExApp 登録の apiKey で同�
 uv run gwr serve examples/poc.toml --host 0.0.0.0 --port 8000
 ```
 
-- `GWR_API_KEY` を設定すると `/invoke` が `x-api-key` を検証します。未設定または空のまま
-  `127.0.0.1` 以外で待受けようとすると、起動を拒否します。
+- `GWR_API_KEY` を設定すると、`/healthz`・`/ui-spec` と FastAPI の文書の経路（`/docs`・`/redoc`・
+  `/openapi.json`）のほかは、すべて `x-api-key` を検証します。未設定または空のまま `127.0.0.1` 以外で
+  待受けようとすると、起動を拒否します。
 - 実 LLM/RAG/CI に繋ぐなら `GWR_*_ENDPOINT` 系を併せて設定（[委譲先への接続](delegates.md)）。
 
 動作確認：

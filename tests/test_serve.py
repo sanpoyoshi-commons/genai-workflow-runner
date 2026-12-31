@@ -1,8 +1,12 @@
 """serve: /invoke が源内OSS の Web プロトコル準拠で {outputs, artifacts} を返す（mock LLM）。"""
 
+import asyncio
 import base64
 import io
+import json
+import threading
 from pathlib import Path
+from urllib.parse import unquote
 
 import pandas as pd
 import pytest
@@ -198,3 +202,208 @@ from = "$.vars.answer"
     )
     assert resp.status_code == 200
     assert resp.json()["error"]["reason"] == "INVALID_TYPE"
+
+
+# --- API キーの検査を通さない経路は、決めたものだけ -----------------------------
+
+ONE_CALL_TOML = """
+version = "1"
+
+[[inputs]]
+key = "q"
+type = "text"
+required = false
+
+[[steps]]
+id = "ask"
+type = "llm"
+in = { question = "x" }
+out = "vars.msg"
+
+[[outputs]]
+key = "msg"
+from = "$.vars.msg"
+type = "text"
+"""
+
+
+class _GatedLLM(FakeLLMAdapter):
+    """gate が開くまで predict の中で止まる Fake。"""
+
+    def __init__(self):
+        super().__init__(output="answer")
+        self.gate = threading.Event()
+
+    def predict(self, request):
+        assert self.gate.wait(5.0), "gate が開かなかった"
+        return super().predict(request)
+
+
+def _guarded(api_key="k", llm=None, **options):
+    """アプリと、フローが走ったかどうかを calls で見られる LLM の Fake を返す。"""
+    llm = llm or FakeLLMAdapter(output="answer")
+    workflow = WorkflowApp.from_toml(ONE_CALL_TOML, adapters={"llm": llm})
+    return create_app(workflow, api_key=api_key, **options), llm
+
+
+def _request(app, method, raw_path, *, key=None, chunks=(b'{"inputs": {}}',), root_path="",
+             headers=()):
+    """ASGI の要求を直接渡し、(status, body) を返す。
+
+    HTTP クライアントは送る前に経路を書き換えることがあるため使わない。scope の形は uvicorn に
+    合わせる（path はパーセント復号した値で、root_path があればその後ろに付く）。
+    """
+    sent = []
+    pending = list(chunks)
+    all_headers = [(b"host", b"testserver"), (b"content-type", b"application/json"), *headers]
+    if key is not None:
+        all_headers.append((b"x-api-key", key.encode()))
+
+    async def receive():
+        if not pending:
+            return {"type": "http.disconnect"}
+        body = pending.pop(0)
+        return {"type": "http.request", "body": body, "more_body": bool(pending)}
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": method,
+        "scheme": "http",
+        "path": root_path + unquote(raw_path),
+        "raw_path": (root_path + raw_path).encode("ascii"),
+        "query_string": b"",
+        "root_path": root_path,
+        "headers": all_headers,
+        "client": ("127.0.0.1", 50000),
+        "server": ("testserver", 80),
+    }
+    asyncio.run(app(scope, receive, send))
+    status = next(m["status"] for m in sent if m["type"] == "http.response.start")
+    body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+    return status, body
+
+
+@pytest.mark.parametrize(
+    "raw_path",
+    [
+        "/invoke",
+        "/invoke%0A",
+        "/invoke%0D",
+        "/invoke/",
+        "/INVOKE",
+        "//invoke",
+        "/invoke/status",
+        "/no-such-path",
+        "/",
+        "",
+    ],
+)
+def test_post_without_key_is_rejected_on_every_spelling(raw_path):
+    app, llm = _guarded()
+    status, _ = _request(app, "POST", raw_path)
+    assert (status, len(llm.calls)) == (401, 0)
+
+
+def test_wrong_key_is_rejected_when_path_ends_with_newline():
+    app, llm = _guarded()
+    status, _ = _request(app, "POST", "/invoke%0A", key="wrong")
+    assert (status, len(llm.calls)) == (401, 0)
+
+
+@pytest.mark.parametrize("suffix", ["", "%0A", "/"])
+def test_status_url_without_key_is_rejected_on_every_spelling(suffix):
+    app, llm = _guarded(llm=_GatedLLM(), invoke_timeout=0.05)
+    try:
+        status, body = _request(
+            app, "POST", "/invoke", key="k", headers=[(b"idempotency-key", b"a" * 64)]
+        )
+        assert status == 202
+        status_url = json.loads(body)["status_url"]
+        assert _request(app, "GET", status_url, key="k", chunks=(b"",))[0] == 200
+        assert _request(app, "GET", status_url + suffix, chunks=(b"",))[0] == 401
+    finally:
+        llm.gate.set()
+
+
+@pytest.mark.parametrize("raw_path", ["/invoke", "/invoke%0A"])
+def test_invoke_under_root_path_requires_key(raw_path):
+    app, llm = _guarded()
+    status, _ = _request(app, "POST", raw_path, root_path="/prefix")
+    assert (status, len(llm.calls)) == (401, 0)
+
+
+def test_invoke_under_root_path_works_with_key():
+    app, llm = _guarded()
+    status, _ = _request(app, "POST", "/invoke", key="k", root_path="/prefix")
+    assert (status, len(llm.calls)) == (200, 1)
+
+
+OVERSIZED_CHUNKS = (b'{"inputs": {"q": "', b"x" * 200, b'"}}')
+
+
+@pytest.mark.parametrize("raw_path", ["/invoke", "/invoke%0A"])
+def test_content_length_over_limit_is_rejected_on_every_spelling(raw_path):
+    app, llm = _guarded(max_body_bytes=100)
+    length = str(sum(map(len, OVERSIZED_CHUNKS))).encode()
+    status, _ = _request(
+        app, "POST", raw_path, key="k", chunks=OVERSIZED_CHUNKS,
+        headers=[(b"content-length", length)],
+    )
+    assert (status, len(llm.calls)) == (413, 0)
+
+
+def test_streamed_body_over_limit_is_rejected():
+    app, llm = _guarded(max_body_bytes=100)
+    status, _ = _request(app, "POST", "/invoke", key="k", chunks=OVERSIZED_CHUNKS)
+    assert (status, len(llm.calls)) == (413, 0)
+
+
+def test_streamed_body_to_path_with_trailing_newline_is_never_read():
+    # 末尾に改行の付いた経路は、どの経路にも一致しない。長さの申告が無い本文は、読まずに 404。
+    app, llm = _guarded(max_body_bytes=100)
+    reads = []
+
+    async def counting(scope, receive, send):
+        async def counted_receive():
+            reads.append(1)
+            return await receive()
+
+        await app(scope, counted_receive, send)
+
+    status, _ = _request(counting, "POST", "/invoke%0A", key="k", chunks=OVERSIZED_CHUNKS)
+    assert (status, len(reads), len(llm.calls)) == (404, 0, 0)
+
+
+def test_correct_key_still_runs_the_flow():
+    app, llm = _guarded()
+    status, body = _request(app, "POST", "/invoke", key="k")
+    assert (status, len(llm.calls)) == (200, 1)
+    assert "answer" in json.loads(body)["outputs"]
+
+
+@pytest.mark.parametrize(
+    "raw_path",
+    ["/healthz", "/ui-spec", "/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json"],
+)
+def test_open_paths_answer_without_key(raw_path):
+    app, _ = _guarded()
+    assert _request(app, "GET", raw_path, chunks=(b"",))[0] == 200
+
+
+@pytest.mark.parametrize("raw_path", ["/healthz%0A", "/healthz/", "/docs/other", "/ui-spec%0A"])
+def test_open_paths_are_matched_exactly(raw_path):
+    app, _ = _guarded()
+    assert _request(app, "GET", raw_path, chunks=(b"",))[0] == 401
+
+
+def test_without_configured_key_requests_are_not_authenticated():
+    app, llm = _guarded(api_key=None)
+    assert _request(app, "POST", "/invoke")[0] == 200
+    assert len(llm.calls) == 1
+    assert _request(app, "GET", "/healthz", chunks=(b"",))[0] == 200
+    assert _request(app, "POST", "/no-such-path")[0] == 404

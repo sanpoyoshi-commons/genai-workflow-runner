@@ -1,6 +1,6 @@
 [project]
 name = "gwr"
-version = "0.4.0"
+version = "0.4.1"
 description = "TOMLで多段のAI業務ワークフローを定義・実行する汎用ランナー（完全オリジナル・Apache-2.0）。ガバメントAI 源内 OSS の genai-web プロトコル準拠AIアプリとして接続可能"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -21,6 +21,7 @@ mcp = [
 serve = [
     "fastapi>=0.110",      # MIT — /invoke HTTP 層
     "uvicorn>=0.29",       # BSD-3
+    "starlette>=1.11.2",   # BSD-3 — 経路の一致の修正（CVE-2026-155940）を含む版
 ]
 http = [
     "httpx>=0.27",         # BSD-3 — 委譲先 API への本番 HTTP 接続
